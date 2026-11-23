@@ -9,7 +9,9 @@
 // Tabs in private windows use a separate in-memory profile ("jar" private)
 // that is thrown away when the private session ends; normal tabs use the
 // on-disk profile ("jar" normal). Each jar's cookies are mirrored with the
-// matching Firefox cookie jar.
+// matching Firefox cookie jar. Sites kept separate ("site:example.com",
+// "private-site:example.com") get their own in-memory profile each, which
+// Firefox never mirrors: nothing goes in from Firefox, nothing comes out.
 
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
@@ -190,7 +192,9 @@ Window TopAncestor(Window w) {
 // ------------------------------------------------------------------ jars --
 // A jar is a Chromium profile (request context) plus the cookie mirroring
 // with its Firefox counterpart. "normal" uses the on-disk global profile;
-// "private" is an in-memory profile, replaced at every new private session.
+// every other jar is an in-memory profile of its own: "private" is replaced
+// at every new private session, and a site jar ("site:...", "private-site:...")
+// is never mirrored, since Firefox never sends it a cookies-replace.
 
 struct CookieRec {
   std::string domain, path, name, value;
@@ -511,8 +515,9 @@ Jar* GetJar(const std::string& name) {
   if (it != g_jars.end()) return it->second.get();
   auto jar = std::make_unique<Jar>();
   jar->name = name;
-  if (name == "private") {
-    // Empty cache path: everything (cookies, storage, cache) stays in memory.
+  if (name != "normal") {
+    // Empty cache path: everything (cookies, storage, cache) stays in memory,
+    // in a profile of its own.
     CefRequestContextSettings s;
     jar->context = CefRequestContext::CreateContext(s, nullptr);
   }
@@ -1162,6 +1167,28 @@ void CloseTab(Tab& t) {
   }
 }
 
+bool StartsWith(const std::string& s, const char* prefix) {
+  return s.rfind(prefix, 0) == 0;
+}
+
+// Close a jar's tabs and forget its in-memory profile (cookies, storage,
+// cache). The Jar object stays allocated, inert, because cookie callbacks
+// may still refer to it. A later tab with the same jar name gets a fresh one.
+void RetireJar(const std::string& name) {
+  for (auto& [tid, t] : g_tabs)
+    if (t.jar == name) CloseTab(t);
+  auto it = g_jars.find(name);
+  if (it == g_jars.end()) return;
+  Jar* j = it->second.get();
+  j->retired = true;
+  j->sync_on = false;
+  j->poll_again = false;
+  j->snapshot.clear();
+  j->context = nullptr;  // drop our reference to the profile
+  g_retired_jars.push_back(std::move(it->second));
+  g_jars.erase(it);
+}
+
 // ------------------------------------------------------------- commands --
 
 void ReadRect(CefRefPtr<CefDictionaryValue> c, Tab& t) {
@@ -1278,21 +1305,35 @@ void HandleLine(const std::string& line) {
     return;
   }
   if (cmd == "private-end") {
-    // The last private window closed: forget the in-memory profile entirely
-    // (cookies, storage, cache). The next private window gets a fresh one.
+    // The last private window closed: forget the in-memory profiles
+    // entirely (cookies, storage, cache), the private jar and the private
+    // windows' separate sites. The next private window gets fresh ones.
+    std::vector<std::string> names;
+    for (auto& [name, jar] : g_jars)
+      if (name == "private" || StartsWith(name, "private-site:")) names.push_back(name);
     for (auto& [tid, t] : g_tabs)
       if (t.jar == "private") CloseTab(t);
-    auto pj = g_jars.find("private");
-    if (pj != g_jars.end()) {
-      pj->second->retired = true;
-      pj->second->sync_on = false;
-      pj->second->poll_again = false;
-      pj->second->snapshot.clear();
-      pj->second->context = nullptr;  // drop our reference to the profile
-      g_retired_jars.push_back(std::move(pj->second));
-      g_jars.erase(pj);
-    }
+    for (auto& name : names) RetireJar(name);
     Emit(Event("private-ended"));
+    return;
+  }
+  if (cmd == "separate-clear") {
+    // Firefox cleared all its cookies: clear the separate sites' jars too
+    // ("private-site:" ones for private=true), keeping their tabs open.
+    const char* prefix = c->GetBool("private") ? "private-site:" : "site:";
+    for (auto& [name, jar] : g_jars)
+      if (StartsWith(name, prefix) && !jar->retired)
+        jar->Manager()->DeleteCookies("", "", nullptr);
+    return;
+  }
+  if (cmd == "jar-end") {
+    // A site is no longer kept separate: close its tabs (Firefox reopens
+    // them) and forget its profile. The shared jars can't be ended this way.
+    const std::string name = JarName(c);
+    if (StartsWith(name, "site:") || StartsWith(name, "private-site:")) RetireJar(name);
+    auto d = Event("jar-ended");
+    d->SetString("jar", name);
+    Emit(d);
     return;
   }
   if (cmd == "classified") {

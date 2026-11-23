@@ -178,6 +178,50 @@ def test_private_end_discards_private_profile(engine, start_host, site):
     assert site.wait_for(lambda e: e["path"] == "/")["user"] is None
 
 
+def test_separate_site_jars_are_apart_and_never_mirrored(engine, start_host, site):
+    """A "site:" jar starts empty, isn't shared with the normal jar or with
+    another site's jar, never reports cookie changes, and jar-end forgets it."""
+    h = start_host(engine)
+    h.send(cmd="cookies-replace", jar="normal", cookies=[ALICE])
+    h.wait_event("cookies-ready", jar="normal")
+    h.create(1, site.url("/"), jar="site:a")
+    assert site.wait_for(lambda e: e["path"] == "/")["user"] is None  # Firefox's alice isn't there
+    h.mark()
+    h.send(cmd="navigate", id=1, url=site.url("/login?u=sam"))
+    site.wait_for(lambda e: e["path"] == "/" and e["user"] == "sam", what="sign-in in the site jar")
+    time.sleep(2.5)  # more than two cookie polls
+    assert not [e for e in h.events if e["event"].startswith("cookie")], h.events
+    assert [c["value"] for c in h.cookies("normal") if c["name"] == "session"] == ["alice"]
+    # Another tab in the same site jar shares its sign-in; another site's jar doesn't.
+    site.reset()
+    h.create(2, site.url("/"), jar="site:a")
+    assert site.wait_for(lambda e: e["path"] == "/")["user"] == "sam"
+    site.reset()
+    h.create(3, site.url("/"), jar="site:b")
+    assert site.wait_for(lambda e: e["path"] == "/")["user"] is None
+    # Firefox cleared all cookies: separate jars lose theirs, tabs stay open.
+    h.send(cmd="navigate", id=3, url=site.url("/login?u=bea"))
+    site.wait_for(lambda e: e["path"] == "/" and e["user"] == "bea", what="sign-in in site:b")
+    h.send(cmd="separate-clear", private=False)
+    time.sleep(0.5)
+    site.reset()
+    h.send(cmd="reload", id=3)
+    assert site.wait_for(lambda e: e["path"] == "/")["user"] is None
+    # jar-end closes the jar's tabs and forgets it; the shared jars can't be ended.
+    h.mark()
+    h.send(cmd="jar-end", jar="site:a")
+    h.wait_event("jar-ended", jar="site:a")
+    h.wait_event("closed", id=1)
+    h.wait_event("closed", id=2)
+    h.send(cmd="jar-end", jar="normal")
+    h.wait_event("jar-ended", jar="normal")
+    assert [c["value"] for c in h.cookies("normal") if c["name"] == "session"] == ["alice"]
+    assert not [e for e in h.events if e["event"] == "closed" and e.get("id") == 3]
+    site.reset()
+    h.create(4, site.url("/"), jar="site:a")
+    assert site.wait_for(lambda e: e["path"] == "/")["user"] is None
+
+
 def red_width(parent):
     row = parent.row(TOP + 10, 0, W)
     return sum(1 for px in row if close_to(px, (255, 0, 0), 40))

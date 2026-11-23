@@ -267,6 +267,82 @@ def test_site_rule_opens_site_in_its_engine(browser, site):
     assert browser.m.js("return HybridTest.rules()") == {}
 
 
+# ------------------------------------------------------------ separate sites --
+
+def session_in_firefox(browser, host):
+    return browser.m.js("""return Services.cookies.getCookiesFromHost(arguments[0], {})
+                             .filter(c => c.name === 'session').map(c => c.value)""", host)
+
+
+def test_separate_site_keeps_sign_ins_apart(browser, site):
+    """127.0.0.1 is kept separate; localhost (same server, another site) is the control."""
+    other = "http://" + site.other + "/"
+    browser.m.js(ADD_COOKIE, "127.0.0.1", "session", "alice", {})
+    browser.m.js(ADD_COOKIE, "localhost", "session", "lou", {})
+    shared = browser.m.js("return HybridTest.openTab(arguments[0], 'blink')", site.url("/"))
+    assert site.wait_for(lambda e: e["path"] == "/" and e["engine"] == "blink")["user"] == "alice"
+
+    # Turning it on reopens the open tab in a jar of its own, signed out.
+    site.reset()
+    browser.m.js("HybridTest.setSeparate('127.0.0.1', true)")
+    assert browser.m.js("return HybridTest.separateSites()") == ["127.0.0.1"]
+    browser.wait_tab(shared, lambda t: t["jar"] == "site:127.0.0.1", what="tab in the site's own jar")
+    view = site.wait_for(lambda e: e["path"] == "/" and e["engine"] == "blink", what="reopened view")
+    assert view["user"] is None, view
+
+    # A sign-in there stays there: Firefox keeps alice.
+    browser.m.js("HybridTest.navigate(arguments[0], arguments[1])", shared, site.url("/login?u=sam"))
+    site.wait_for(lambda e: e["path"] == "/" and e["user"] == "sam", what="separate sign-in")
+    time.sleep(2.5)  # more than two cookie polls
+    assert session_in_firefox(browser, "127.0.0.1") == ["alice"]
+
+    # Firefox's change to that site doesn't reach the engine either.
+    browser.m.js(ADD_COOKIE, "127.0.0.1", "session", "mallory", {})
+    time.sleep(1)
+    site.reset()
+    second = browser.m.js("return HybridTest.openTab(arguments[0], 'blink')", site.url("/"))
+    assert browser.tab(second)["jar"] == "site:127.0.0.1"
+    assert site.wait_for(lambda e: e["path"] == "/" and e["engine"] == "blink")["user"] == "sam"
+
+    # Other sites are still shared, in the same window.
+    o = browser.m.js("return HybridTest.openTab(arguments[0], 'blink')", other)
+    assert browser.tab(o)["jar"] == "normal"
+    view = site.wait_for(lambda e: e["path"] == "/" and e["engine"] == "blink" and e["user"] == "lou",
+                         what="control site signed in")
+    assert view
+
+    # Typing a shared site's address in a separate tab moves it to the shared jar.
+    browser.m.js("HybridTest.navigate(arguments[0], arguments[1])", second, other)
+    browser.wait_tab(second, lambda t: t["jar"] == "normal", what="tab back in the shared jar")
+
+    # Turning it off: tabs reopen shared, with Firefox's sign-in, and the
+    # site's own jar is forgotten.
+    site.reset()
+    browser.m.js("HybridTest.setSeparate('127.0.0.1', false)")
+    browser.wait_tab(shared, lambda t: t["jar"] == "normal", what="tab back in the shared jar")
+    view = site.wait_for(lambda e: e["path"] == "/" and e["engine"] == "blink" and e["user"] is not None
+                         and e["host"].startswith("127.0.0.1"), what="shared view")
+    assert view["user"] == "mallory", view
+    deadline = time.time() + 10
+    # The console quotes each argument: "Blink forgot separate jar" "site:127.0.0.1"
+    while 'forgot separate jar" "site:127.0.0.1"' not in browser.log_text():
+        assert time.time() < deadline, "the site's own jar was never ended"
+        time.sleep(0.25)
+
+
+def test_separate_site_setting_is_not_recorded_from_private_windows(browser, site):
+    browser.m.js(OPEN_PRIVATE)
+    browser.m.wait(IN_PRIVATE + "return P.HybridTest && P.HybridTest.isPrivate", what="private window layer")
+    browser.m.js(IN_PRIVATE + "P.HybridTest.setSeparate('127.0.0.1', true)")
+    assert browser.m.js("return HybridTest.separateSites()") == []
+    # A site made separate elsewhere is separate in private windows too, in
+    # a private jar of its own.
+    browser.m.js("HybridTest.setSeparate('127.0.0.1', true)")
+    i = browser.m.js(IN_PRIVATE + "return P.HybridTest.openTab(arguments[0], 'blink')", site.url("/"))
+    browser.m.wait(IN_PRIVATE + "return P.HybridTest.tabs()[arguments[0]].jar === 'private-site:127.0.0.1'",
+                   i, what="private separate jar")
+
+
 # ------------------------------------------------------------ uBlock Origin --
 
 UBLOCK = os.path.join(ROOT, "third_party/test-addons/ublock-origin.xpi")

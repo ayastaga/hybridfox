@@ -187,6 +187,33 @@ since that would record a site you visited privately.
 *Tests:* `test_site_rule_opens_site_in_its_engine`,
 `test_refusal_bar_offers_chromium`, `test_private_window_isolation_and_discard`.
 
+**Separate sign-ins for chosen sites.** Right-click a tab and choose *Keep
+example.com Sign-ins Separate from Firefox*. Engine tabs for that site then
+use a profile of their own, in memory, that starts signed out: Firefox's
+cookies for the site never reach Blink or WebKit, and cookies those engines
+set for it never come back to Firefox, in either kind of tab. Tabs already
+open reopen in the right profile when you turn it on or off, and typing
+another site's address in such a tab moves it to the shared profile.
+Separate sign-ins last until the browser closes (or the engine crashes), are
+shared between that site's tabs in one engine but not between engines, and
+are cleared when you clear all cookies in Firefox. The setting can't be
+changed from private windows, but it applies there, with private profiles
+of their own that end with the private session. Use it for a site you want
+an engine to treat as a stranger: a second account, or a page you don't
+trust with your Firefox sign-in.
+*Tests:* `test_separate_site_keeps_sign_ins_apart`,
+`test_separate_site_setting_is_not_recorded_from_private_windows`,
+`test_separate_site_jars_are_apart_and_never_mirrored` (both engines).
+Untested: the tab menu item.
+
+What it doesn't do: the separate profile is a separate cookie and storage
+jar, not a separate process. The engine's main process still holds every
+profile, so an exploit that takes over that process can reach your shared
+sign-ins too. Links followed inside a separate site's page stay in its
+profile (so sign-in redirects through other sites keep working), and
+removing just that site's data in Firefox ("Forget About This Site") doesn't
+reach the separate profile; clearing all cookies does.
+
 **Crash recovery.** If an engine's process crashes, it is restarted and its
 tabs reopen where they were, still signed in. After 3 crashes in 2 minutes
 it is left stopped, and the engine button says so ("Blink · stopped").
@@ -283,6 +310,15 @@ apart. Mirroring them would undo the isolation, so they stay in Gecko:
 The cost: a sign-in that lives only in a container, or a third-party
 embed's partitioned cookie, isn't carried into engine tabs. Sign-ins made
 in normal (and private) tabs are.
+
+Sites you choose to keep separate (pref `hybrid.separateSites`, a JSON
+list of sites) are left out of the mirroring in both directions, by
+registrable domain, so `www.example.com` and `.example.com` cookies count
+as `example.com`'s. Their engine tabs use a jar named `site:example.com`
+(`private-site:example.com` in private windows): each is its own in-memory
+profile, which Firefox never sends a `cookies-replace` to, so the engine
+never mirrors it. `jar-end` forgets one when the site is shared again;
+`separate-clear` empties them all when Firefox clears its cookies.
 
 ## Running the tests
 

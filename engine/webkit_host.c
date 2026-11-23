@@ -8,7 +8,9 @@
  * Profiles ("jars"): "normal" and "private" are both ephemeral WebKit
  * contexts (nothing is written to disk). Sign-ins come from Firefox's cookie
  * jar, mirrored both ways. The private context is replaced at every new
- * private session.
+ * private session. Sites kept separate ("site:example.com",
+ * "private-site:example.com") get a context each that Firefox never
+ * mirrors: nothing goes in from Firefox, nothing comes out.
  */
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
@@ -895,6 +897,22 @@ static void read_rect(JsonObject *c, Tab *t) {
 
 static const char *jar_name(JsonObject *c) { return json_object_get_string_member_with_default(c, "jar", "normal"); }
 
+/* Close a jar's tabs and drop its context (cookies, storage, cache). The Jar
+ * stays allocated, inert, because cookie callbacks may still refer to it. */
+static void retire_jar(const char *name) {
+  GList *vals = g_hash_table_get_values(tabs);
+  for (GList *l = vals; l; l = l->next)
+    if (!g_strcmp0(((Tab *)l->data)->jar, name)) destroy_tab(l->data, TRUE);
+  g_list_free(vals);
+  Jar *j = g_hash_table_lookup(jars, name);
+  if (!j) return;
+  j->retired = TRUE;
+  j->sync_on = FALSE;
+  g_hash_table_steal(jars, name);
+  g_ptr_array_add(retired_jars, j);
+  g_clear_object(&j->context);
+}
+
 static int cookie_ops_inflight(void) {
   int n = 0;
   GHashTableIter it;
@@ -957,19 +975,34 @@ static void handle_line(const char *line) {
     Jar *jar = get_jar(jar_name(c));
     webkit_cookie_manager_get_all_cookies(jar_cookies(jar), NULL, dump_finished, g_strdup(jar->name));
   } else if (!strcmp(cmd, "private-end")) {
-    GList *vals = g_hash_table_get_values(tabs);
-    for (GList *l = vals; l; l = l->next)
-      if (!g_strcmp0(((Tab *)l->data)->jar, "private")) destroy_tab(l->data, TRUE);
-    g_list_free(vals);
-    Jar *pj = g_hash_table_lookup(jars, "private");
-    if (pj) {
-      pj->retired = TRUE;
-      pj->sync_on = FALSE;
-      g_hash_table_steal(jars, "private");
-      g_ptr_array_add(retired_jars, pj);
-      g_clear_object(&pj->context); /* drop the in-memory profile */
-    }
+    /* The private jar and the private windows' separate sites. */
+    GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
+    GHashTableIter it;
+    gpointer k;
+    g_hash_table_iter_init(&it, jars);
+    while (g_hash_table_iter_next(&it, &k, NULL))
+      if (!strcmp(k, "private") || g_str_has_prefix(k, "private-site:")) g_ptr_array_add(names, g_strdup(k));
+    for (guint i = 0; i < names->len; i++) retire_jar(g_ptr_array_index(names, i));
+    g_ptr_array_unref(names);
+    retire_jar("private"); /* its tabs, even if the jar was never created */
     emit(event("private-ended", -1));
+  } else if (!strcmp(cmd, "separate-clear")) {
+    /* Firefox cleared all its cookies: clear the separate sites' jars too. */
+    const char *prefix = json_object_get_boolean_member_with_default(c, "private", FALSE) ? "private-site:" : "site:";
+    GHashTableIter it;
+    gpointer k, v;
+    g_hash_table_iter_init(&it, jars);
+    while (g_hash_table_iter_next(&it, &k, &v))
+      if (g_str_has_prefix(k, prefix) && ((Jar *)v)->context)
+        webkit_website_data_manager_clear(webkit_web_context_get_website_data_manager(((Jar *)v)->context),
+                                          WEBKIT_WEBSITE_DATA_COOKIES, 0, NULL, NULL, NULL);
+  } else if (!strcmp(cmd, "jar-end")) {
+    /* A site is no longer kept separate. The shared jars can't be ended. */
+    const char *name = jar_name(c);
+    if (g_str_has_prefix(name, "site:") || g_str_has_prefix(name, "private-site:")) retire_jar(name);
+    JsonBuilder *b = event("jar-ended", -1);
+    add_str(b, "jar", name);
+    emit(b);
   } else if (!strcmp(cmd, "classified")) {
     resolve_check(json_object_get_int_member(c, "req"), json_object_get_string_member_with_default(c, "reason", ""));
   } else if (!strcmp(cmd, "protection-reset")) {
