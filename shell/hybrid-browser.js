@@ -79,10 +79,12 @@
         if (!h) break;
         // Answers given for one site don't carry over to the next.
         if (originOf(ev.url) !== originOf(h.url)) forgetPermissions(tab);
+        const moved = ev.url !== h.url;
         h.url = ev.url;
         persist(tab);
         mirrorIdentity(tab);
         refreshSoon(tab);
+        if (moved) lead(tab, ev.url);
         break;
       case "favicon":
         if (h) setEngineIcon(tab, ev.url);
@@ -853,6 +855,7 @@
     const orig = obj?.[name];
     if (typeof orig !== "function") return;
     obj[name] = function (...args) {
+      if (cmd === "reload") reloadFollowers(gBrowser.selectedTab);
       const h = gBrowser.selectedTab._hybrid;
       if (h) {
         send(h.engine, { cmd, id: h.id, ...extra });
@@ -931,7 +934,12 @@
             request.cancel(Cr.NS_BINDING_ABORTED);
           } catch (e) {}
           window.setTimeout(() => switchEngine(tab, engine, spec), 0);
+          return;
         }
+        // Led with the address asked for, before any redirect, so each
+        // engine follows its own redirects. A reload asks for the address
+        // the tab is already on: reloadFollowers handles that.
+        if (spec !== browser.currentURI?.spec) lead(tab, spec);
         return;
       }
       if (!spec || spec === "about:blank") return;
@@ -944,7 +952,13 @@
       if (!webProgress?.isTopLevel) return;
       const tab = gBrowser.getTabForBrowser(browser);
       const h = tab?._hybrid;
-      if (!h) return;
+      if (!h) {
+        // Gecko tabs lead when a load starts (onStateChange); a page
+        // changing its own address (history.pushState, #anchors) only shows
+        // here.
+        if (tab && (flags & SAME_DOCUMENT)) lead(tab, location.spec);
+        return;
+      }
       if (location.spec === "about:blank") {
         window.setTimeout(() => tab._hybrid === h && reapplyIdentity(tab), 0);
         return;
@@ -1122,6 +1136,102 @@
     for (const entry of [...h.permissionBars.values()]) entry.drop();
   }
 
+  // ---------------------------------------------------- comparing engines --
+  // "Compare in All Engines" opens the tab's page in every other engine, in
+  // tabs beside it, linked as a group. The selected member leads: when it
+  // goes to a new address or reloads, the others follow. Members that
+  // aren't selected never lead, so a page that redirects differently per
+  // engine, or changes its own address, stays in its tab instead of
+  // bouncing between engines. Groups live only in memory: not saved, not
+  // restored.
+
+  function isWeb(spec) {
+    return /^https?:/i.test(spec || "");
+  }
+
+  function addressOf(tab) {
+    return tab._hybrid ? tab._hybrid.url : tab.linkedBrowser?.currentURI?.spec || "";
+  }
+
+  function groupOf(tab) {
+    return tab?._compare || null;
+  }
+
+  function compareTab(tab) {
+    if (groupOf(tab)) return [...groupOf(tab).tabs];
+    const url = addressOf(tab);
+    if (!isWeb(url)) return [];
+    const group = { tabs: new Set([tab]) };
+    tab._compare = group;
+    tab.setAttribute("hybrid-compare", "true");
+    const current = tab._hybrid?.engine || "gecko";
+    let index = tab._tPos + 1;
+    for (const engine of ENGINE_ORDER) {
+      if (engine === current) continue;
+      if (engine !== "gecko" && (engineFailures[engine] || HybridHost.failureOf(engine))) continue;
+      const member = gBrowser.addTrustedTab(engine === "gecko" ? url : "about:blank", {
+        inBackground: true,
+        index: index++,
+      });
+      member._compare = group;
+      member.setAttribute("hybrid-compare", "true");
+      group.tabs.add(member);
+      if (engine !== "gecko") switchEngine(member, engine, url);
+    }
+    log("comparing", url, "in", group.tabs.size, "engines");
+    return [...group.tabs];
+  }
+
+  function stopComparing(tab) {
+    const group = groupOf(tab);
+    if (!group) return;
+    for (const member of group.tabs) {
+      delete member._compare;
+      member.removeAttribute("hybrid-compare");
+    }
+    group.tabs.clear();
+  }
+
+  function leaveGroup(tab) {
+    const group = groupOf(tab);
+    if (!group) return;
+    group.tabs.delete(tab);
+    delete tab._compare;
+    tab.removeAttribute("hybrid-compare");
+    if (group.tabs.size < 2) stopComparing([...group.tabs][0]);
+  }
+
+  // The selected member went to |url|: take the others there.
+  function lead(tab, url) {
+    const group = groupOf(tab);
+    if (!group || !tab.selected || !isWeb(url)) return;
+    for (const member of group.tabs) {
+      if (member === tab || addressOf(member) === url) continue;
+      const waiting = waitingForSandbox.get(member);
+      if (waiting) {
+        waiting.url = url;
+      } else if (member._hybrid) {
+        redirect(member, url);
+      } else {
+        // A normal load, kept in the member's history (geckoLoad replaces it).
+        const opts = { triggeringPrincipal: systemPrincipal };
+        const browser = member.linkedBrowser;
+        if (browser.fixupAndLoadURIString) browser.fixupAndLoadURIString(url, opts);
+        else browser.loadURI(Services.io.newURI(url), opts);
+      }
+    }
+  }
+
+  function reloadFollowers(tab) {
+    const group = groupOf(tab);
+    if (!group || !tab.selected) return;
+    for (const member of group.tabs) {
+      if (member === tab) continue;
+      if (member._hybrid) send(member._hybrid.engine, { cmd: "reload", id: member._hybrid.id });
+      else member.linkedBrowser.reload();
+    }
+  }
+
   // ------------------------------------------------------ sandbox consent --
   // Where an engine can't sandbox its pages, the first tab that would move
   // to it waits behind a bar until the user agrees, once per browser run
@@ -1203,6 +1313,7 @@
   const css = `
     .tabbrowser-tab[hybrid-engine="blink"] .tab-background { box-shadow: inset 0 -3px 0 #1f9ec4 !important; }
     .tabbrowser-tab[hybrid-engine="webkit"] .tab-background { box-shadow: inset 0 -3px 0 #8e44ad !important; }
+    .tabbrowser-tab[hybrid-compare] .tab-background { border-top: 2px dotted #e8590c !important; }
     .tabbrowser-tab[hybrid-dead] .tab-label { text-decoration: line-through; }
     #hybrid-engine-button .toolbarbutton-icon { display: none !important; }
     #hybrid-engine-button .toolbarbutton-text {
@@ -1222,8 +1333,15 @@
       if (e.target !== popup) return;
       const tab = getTab();
       const current = tab._hybrid?.engine || "gecko";
+      const compareItem = popup.querySelector(".hybrid-compare-item");
+      if (compareItem) {
+        const inGroup = !!groupOf(tab);
+        compareItem.setAttribute("label", inGroup ? "Stop Comparing" : "Compare in All Engines");
+        compareItem.toggleAttribute("disabled", !inGroup && !isWeb(addressOf(tab)));
+      }
       for (const item of popup.children) {
         const engine = item.getAttribute("engine");
+        if (!engine) continue;
         item.toggleAttribute("checked", engine === current);
         item.toggleAttribute("disabled", engine !== "gecko" && !!(engineFailures[engine] || HybridHost.failureOf(engine)));
       }
@@ -1236,6 +1354,16 @@
       item.addEventListener("command", () => switchEngine(getTab(), engine));
       popup.append(item);
     }
+    popup.append(document.createXULElement("menuseparator"));
+    const compareItem = document.createXULElement("menuitem");
+    compareItem.className = "hybrid-compare-item";
+    compareItem.setAttribute("label", "Compare in All Engines");
+    compareItem.addEventListener("command", () => {
+      const tab = getTab();
+      if (groupOf(tab)) stopComparing(tab);
+      else compareTab(tab);
+    });
+    popup.append(compareItem);
   }
 
   const engineButton = document.createXULElement("toolbarbutton");
@@ -1379,10 +1507,12 @@
         break;
       case "f5":
       case "ctrl+r":
+        reloadFollowers(gBrowser.selectedTab);
         if (h) send(h.engine, { cmd: "reload", id: h.id });
         break;
       case "shift+f5":
       case "ctrl+shift+r":
+        reloadFollowers(gBrowser.selectedTab);
         if (h) send(h.engine, { cmd: "reload", id: h.id, skipCache: true });
         break;
       case "zoom-in":
@@ -1493,6 +1623,7 @@
   gBrowser.tabContainer.addEventListener("TabClose", e => {
     const tab = e.target;
     waitingForSandbox.delete(tab);
+    leaveGroup(tab);
     const h = tab._hybrid;
     if (!h) return;
     send(h.engine, { cmd: "close", id: h.id });
@@ -1564,6 +1695,7 @@
             loading: h ? h.loading : tab.hasAttribute("busy"),
             dead: tab.hasAttribute("hybrid-dead"),
             visible: h?.visible ?? null, // the engine's view is shown
+            compare: tab._compare ? [...tab._compare.tabs].map(tabIndex).sort((a, b) => a - b) : null,
             blocked: h?.blocked ?? 0,
             blockedLog: h?.blockedLog ?? [],
             media: h?.media ?? null,
@@ -1599,6 +1731,8 @@
         }));
       },
       openAnyway: engine => openAnyway(engine),
+      compare: index => compareTab(tabAt(index)).map(tabIndex).sort((a, b) => a - b),
+      stopComparing: index => stopComparing(tabAt(index)),
       // The buttons of the bar |value| on a tab, as a person sees them:
       // {labels}, plus the bar's markup when none are found (Firefox's
       // notification markup changes between versions).
@@ -1631,6 +1765,7 @@
       },
       reload(index) {
         const tab = tabAt(index);
+        reloadFollowers(tab); // as the reload button does
         if (tab._hybrid) send(tab._hybrid.engine, { cmd: "reload", id: tab._hybrid.id });
         else tab.linkedBrowser.reload();
       },

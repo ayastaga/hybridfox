@@ -465,6 +465,125 @@ def test_engine_button_says_sandbox_is_off(browser, site, engine):
     assert browser.m.js("return HybridTest.engineButton().label") == "Gecko"
 
 
+# ---------------------------------------------------------- comparing engines --
+
+def views(site, query, path="/"):
+    """{engine: how often it asked for path?query}."""
+    seen = {}
+    for e in site.log():
+        if e["path"] == path and e["query"] == query:
+            seen[e["engine"]] = seen.get(e["engine"], 0) + 1
+    return seen
+
+
+def wait_views(site, query, engines, at_least=1, path="/", timeout=30):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        seen = views(site, query, path)
+        if all(seen.get(e, 0) >= at_least for e in engines):
+            return seen
+        time.sleep(0.1)
+    raise AssertionError(f"not every engine loaded {path}?{query} {at_least}x: {views(site, query, path)}")
+
+
+def start_compare(browser, site, query="n=1"):
+    """A Gecko tab on /?query, compared: returns {engine: tab index}."""
+    i = browser.m.js("return HybridTest.openTab(arguments[0])", site.url("/?" + query))
+    browser.wait_tab(i, lambda t: t["url"] == site.url("/?" + query) and not t["loading"], what="Gecko tab")
+    members = browser.m.js("return HybridTest.compare(arguments[0])", i)
+    engines = engines_built()
+    assert len(members) == len(engines), (members, engines)
+    wait_views(site, query, engines)
+    by_engine = {}
+    for k in members:
+        t = browser.wait_tab(k, lambda t: not t["loading"] and t["url"] == site.url("/?" + query),
+                             what=f"member {k} settled")
+        by_engine[t["engine"]] = k
+    assert sorted(by_engine) == sorted(engines), by_engine
+    return by_engine
+
+
+def test_compare_opens_the_page_in_every_engine(browser, site):
+    tabs = start_compare(browser, site)
+    members = sorted(tabs.values())
+    for k in members:
+        assert browser.tab(k)["compare"] == members
+    assert browser.tab(tabs["gecko"])["selected"]  # the others open in the background
+
+
+def test_selected_compare_tab_leads_the_others(browser, site):
+    tabs = start_compare(browser, site)
+    engines = engines_built()
+    browser.m.js("HybridTest.navigate(arguments[0], arguments[1])", tabs["gecko"], site.url("/?n=2"))
+    wait_views(site, "n=2", engines)
+    browser.m.js("HybridTest.selectTab(arguments[0])", tabs["blink"])
+    browser.m.js("HybridTest.navigate(arguments[0], arguments[1])", tabs["blink"], site.url("/?n=3"))
+    wait_views(site, "n=3", engines)
+    for k in tabs.values():
+        browser.wait_tab(k, lambda t: t["url"] == site.url("/?n=3"), what=f"tab {k} on n=3")
+
+
+def test_background_compare_tab_does_not_lead(browser, site):
+    tabs = start_compare(browser, site)
+    browser.m.js("HybridTest.navigate(arguments[0], arguments[1])", tabs["blink"], site.url("/?n=4"))
+    wait_views(site, "n=4", ["blink"])
+    time.sleep(2)
+    assert set(views(site, "n=4")) == {"blink"}, views(site, "n=4")
+
+
+def test_reload_in_a_compare_tab_reloads_the_others(browser, site):
+    tabs = start_compare(browser, site)
+    engines = engines_built()
+    before = views(site, "n=1")
+    browser.m.js("HybridTest.reload(arguments[0])", tabs["gecko"])
+
+    def reloaded_everywhere():
+        now = views(site, "n=1")
+        assert all(now.get(e, 0) > before[e] for e in engines), f"not reloaded everywhere: {before} -> {now}"
+    eventually(reloaded_everywhere, timeout=30)
+    time.sleep(1)  # and only once
+    after = views(site, "n=1")
+    assert all(after[e] == before[e] + 1 for e in engines), (before, after)
+
+
+def test_engines_redirected_apart_do_not_chase_each_other(browser, site):
+    """Each engine lands on its own page (/?e=engine). Only the selected tab
+    leads, so the others stay where their redirect took them instead of
+    sending each other back and forth."""
+    tabs = start_compare(browser, site)
+    engines = engines_built()
+    browser.m.js("HybridTest.navigate(arguments[0], arguments[1])", tabs["gecko"], site.url("/by-engine"))
+    wait_views(site, "", engines, path="/by-engine")
+    time.sleep(3)
+    seen = views(site, "", "/by-engine")
+    assert all(n == 1 for n in seen.values()), seen
+    for e, k in tabs.items():
+        if e != "gecko":
+            browser.wait_tab(k, lambda t: t["url"] == site.url(f"/?e={e}") and not t["loading"],
+                             what=f"{e} tab on its own page")
+
+
+def test_closing_compare_tabs_dissolves_the_group(browser, site):
+    tabs = start_compare(browser, site)
+    members = sorted(tabs.values())
+    if len(members) == 3:
+        browser.m.js("gBrowser.removeTab(gBrowser.tabs[arguments[0]])", members[2])
+        members = members[:2]
+        assert browser.tab(members[0])["compare"] == members
+    browser.m.js("gBrowser.removeTab(gBrowser.tabs[arguments[0]])", members[1])
+    assert browser.tab(members[0])["compare"] is None
+
+
+def test_stop_comparing_unlinks_the_tabs(browser, site):
+    tabs = start_compare(browser, site)
+    browser.m.js("HybridTest.stopComparing(arguments[0])", tabs["gecko"])
+    assert all(browser.tab(k)["compare"] is None for k in tabs.values())
+    browser.m.js("HybridTest.navigate(arguments[0], arguments[1])", tabs["gecko"], site.url("/?n=5"))
+    wait_views(site, "n=5", ["gecko"])
+    time.sleep(2)
+    assert set(views(site, "n=5")) == {"gecko"}, views(site, "n=5")
+
+
 # ---------------------------------------------------- missing-sandbox bar --
 
 def start_browser(request, tmp_path, site, env):

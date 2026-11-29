@@ -25,6 +25,7 @@ Fixture pages used by the tests:
   /media?want=KIND  asks for the camera, the microphone or both (KIND:
                     camera, microphone, both), keeps what it gets and
                     reports granted, refused:ErrorName or unavailable
+  /by-engine        redirects to /?e=ENGINE, a different page per engine
   /red              a red 100x100 square on white (for zoom tests)
   /third-party?via=HOST   loads an image from HOST (another origin)
   /ads-test         an ad script and a DoubleClick image (uBlock Origin)
@@ -220,6 +221,13 @@ Promise.all([
   fetch('/_report?permissions=' + encodeURIComponent(JSON.stringify(out)));
 });
 </script>""")
+        if u.path == "/by-engine":
+            self.send_response(302)
+            self.send_header("Location", "/?e=" + engine_of(self.headers.get("User-Agent", "")))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if u.path == "/media":
             return self.send("""<!doctype html><title>Media test</title>
 <body style="font:22px sans-serif;margin:30px"><p id=r>asking</p>
