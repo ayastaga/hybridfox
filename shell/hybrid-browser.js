@@ -84,7 +84,7 @@
         persist(tab);
         mirrorIdentity(tab);
         refreshSoon(tab);
-        if (moved) lead(tab, ev.url);
+        if (moved && !h.ledThisLoad) lead(tab, ev.url);
         break;
       case "favicon":
         if (h) setEngineIcon(tab, ev.url);
@@ -113,6 +113,7 @@
           h.blockedLog = [];
         }
         if (!ev.loading) recordHistory(h);
+        if (!ev.loading && h.loading) h.ledThisLoad = false;
         if (!ev.loading && h.loading) h.loads++;
         h.loading = ev.loading;
         h.canGoBack = ev.canGoBack;
@@ -908,6 +909,13 @@
     h.url = url;
     send(h.engine, { cmd: "navigate", id: h.id, url: h.url });
     refreshSoon(tab);
+    // Lead with the address asked for, and not again with wherever this
+    // load's redirects end up (cleared when it finishes), so each engine
+    // follows its own redirects.
+    if (tab.selected && groupOf(tab)) {
+      h.ledThisLoad = true;
+      lead(tab, url);
+    }
   }
 
   gBrowser.addTabsProgressListener({
