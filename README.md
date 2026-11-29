@@ -16,6 +16,8 @@ HybridFox lets you switch the engine of the tab you're already on. Same window, 
 - **Firefox's protections follow you**: Safe Browsing and Enhanced Tracking Protection apply to Blink tabs
 - **Private windows work**: other engines get an in-memory profile that's thrown away with the private session
 - **Site rules**: "always open this site in Chromium", plus an offer to switch when a page says your browser isn't supported
+- **Separate sign-ins per site**: mark a site (tab menu) so Blink/WebKit never share its cookies with Firefox
+- **Sandbox state shown**: the engine button says "no sandbox" while an engine runs without one
 - **Nothing left behind**: other engines keep no history or cache on disk; visits go into Firefox's history
 
 ## Status

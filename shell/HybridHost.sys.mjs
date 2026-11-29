@@ -8,6 +8,10 @@
  *    it, and changes made in any engine flow back to Firefox and on to the
  *    other engines. "private" jars mirror Firefox's private-browsing cookies
  *    and are discarded when the last private window closes.
+ *  - Separate sites (pref hybrid.separateSites): a site's cookies are never
+ *    mirrored in either direction, and its engine tabs use a jar of their
+ *    own ("site:example.com"; "private-site:..." in private windows) that
+ *    starts empty and lives in memory until the browser closes.
  *  - Protection and extensions: engines ask before loads; Firefox answers
  *    with its own Safe Browsing and tracking protection, and, for Chromium
  *    requests, with the verdict of installed request-filtering extensions
@@ -28,7 +32,8 @@ export const ENGINES = {
   webkit: { label: "WebKit", product: "WebKit", pathEnv: "HYBRID_WEBKIT_HOST" },
 };
 
-const COOKIE_CMDS = new Set(["cookies-replace", "cookie-set", "cookie-del", "cookies-flush"]);
+const COOKIE_CMDS = new Set(["cookies-replace", "cookie-set", "cookie-del", "cookies-flush", "separate-clear"]);
+const SEPARATE_PREF = "hybrid.separateSites";
 // Commands that never wait behind queued tab commands.
 const BYPASS = new Set([
   ...COOKIE_CMDS, "attach", "detach", "quit", "unfocus", "dialog-reply", "private-end",
@@ -53,6 +58,7 @@ class Engine {
     this.starting = false;
     this.ready = false;
     this.failure = null;
+    this.sandbox = null; // the engine's own sandbox: true, false, or null until it says
     this.pending = [];
     this.attached = new Set();
     this.attaching = new Set();
@@ -70,7 +76,8 @@ class Engine {
     if (!this.proc || !this.ready) return false;
     if (BYPASS.has(obj.cmd)) return true;
     if (obj.win !== undefined && !this.attached.has(obj.win)) return false;
-    if (obj.cmd === "create" && !this.jars[obj.jar || "normal"].ready) return false;
+    // Separate-site jars aren't mirrored, so there is nothing to wait for.
+    if (obj.cmd === "create" && this.jars[obj.jar || "normal"]?.ready === false) return false;
     return true;
   }
 
@@ -291,6 +298,8 @@ function onEngineLine(engine, line) {
   switch (ev.event) {
     case "ready":
       engine.ready = true;
+      engine.sandbox = typeof ev.sandbox === "boolean" ? ev.sandbox : null;
+      if (engine.sandbox === false) log(`${engine.info.label} engine is running without its sandbox`);
       CookieSync.start(engine, "normal");
       if ([...windows.values()].some(w => w.isPrivate)) CookieSync.start(engine, "private");
       engine.write({ cmd: "bridge-mode", extensions: Bridge.active });
@@ -345,6 +354,9 @@ function onEngineLine(engine, line) {
       // The engine gave up waiting for a verdict (see classify()).
       log(`${engine.info.label}: no verdict in time for ${ev.kind}`, ev.url, ev.allowed ? "(allowed)" : "(blocked)");
       break; // also delivered to the tab's window below
+    case "jar-ended":
+      log(`${engine.info.label} forgot separate jar`, ev.jar);
+      return;
     case "private-ended":
     case "focused":
     case "unfocused":
@@ -450,6 +462,39 @@ HybridPrivacy.watch(() => {
 
 // ------------------------------------------------- cookies across engines --
 
+// --------------------------------------------------------- separate sites --
+// Sites whose sign-ins are kept apart from Firefox's: their cookies are
+// never mirrored, and their engine tabs get a jar of their own. A site is
+// a registrable domain ("example.com", "example.co.uk"), as for site rules.
+
+const Separate = {
+  sites: new Set(),
+
+  load() {
+    let list = [];
+    try {
+      list = JSON.parse(Services.prefs.getStringPref(SEPARATE_PREF, "[]"));
+    } catch (e) {}
+    this.sites = new Set(Array.isArray(list) ? list.filter(x => typeof x === "string" && x) : []);
+  },
+
+  // A cookie host (".www.example.com", "example.com") -> its site.
+  siteOfHost(host) {
+    host = String(host || "").replace(/^\./, "").toLowerCase();
+    if (!host) return "";
+    try {
+      return Services.eTLD.getBaseDomainFromHost(host);
+    } catch (e) {
+      return host; // an IP address, localhost or a bare public suffix
+    }
+  },
+
+  hasHost(host) {
+    return this.sites.size > 0 && this.sites.has(this.siteOfHost(host));
+  },
+};
+Separate.load();
+
 const CookieSync = (() => {
   const N = Ci.nsICookieNotification;
   const SS = {
@@ -476,7 +521,12 @@ const CookieSync = (() => {
     return oa.privateBrowsingId ? "private" : "normal";
   }
 
+  // Firefox's cookies for |jar|, without separate sites' (never mirrored).
   function allCookies(jar) {
+    return jarCookies(jar).filter(c => !Separate.hasHost(c.host));
+  }
+
+  function jarCookies(jar) {
     const pattern = JSON.stringify({ privateBrowsingId: jar === "private" ? 1 : 0 });
     return Services.cookies.getCookiesWithOriginAttributes(pattern).filter(c => jarOf(c) === jar);
   }
@@ -552,7 +602,7 @@ const CookieSync = (() => {
         return;
       }
       const one = (c, deleted) => {
-        if (!c || jarOf(c) !== topicJar) return;
+        if (!c || jarOf(c) !== topicJar || Separate.hasHost(c.host)) return;
         const w = toWire(c);
         for (const engine of Object.values(engines)) {
           if (!engine.ready || !engine.jars[topicJar].started) continue;
@@ -580,6 +630,8 @@ const CookieSync = (() => {
             if (engine.ready && engine.jars[topicJar].started) {
               engine.send({ cmd: "cookies-replace", jar: topicJar, cookies: [] });
             }
+            // The separate sites' jars too (they keep their tabs).
+            if (engine.ready) engine.send({ cmd: "separate-clear", private: topicJar === "private" });
           }
           break;
       }
@@ -597,7 +649,10 @@ const CookieSync = (() => {
   // notification then relays it to the other engines, but not back.
   function fromEngine(engine, ev, deleted) {
     const jar = ev.jar || "normal";
-    if (!engine.jars[jar].started) return;
+    if (!engine.jars[jar]?.started) return;
+    // A separate site's cookie set in a shared engine jar (an embed, a
+    // link followed in another tab) stays in that engine.
+    if (Separate.hasHost(ev.domain)) return;
     recent.set(keyOf(jar, ev), { value: deleted ? null : ev.value, t: Date.now(), source: engine.name });
     try {
       if (deleted) {
@@ -625,7 +680,23 @@ const CookieSync = (() => {
     for (const k of recent.keys()) if (k.startsWith("private\t")) recent.delete(k);
   }
 
-  return { start, fromEngine, endPrivate };
+  // Sites became separate (|added|) or shared again (|removed|): take the
+  // newly separate sites' cookies out of the engines' shared jars, and put
+  // the shared-again sites' cookies (Firefox's) back in.
+  function separateChanged(added, removed) {
+    const touched = sites => c => sites.has(Separate.siteOfHost(c.host));
+    for (const engine of Object.values(engines)) {
+      if (!engine.ready) continue;
+      for (const jar of ["normal", "private"]) {
+        if (!engine.jars[jar].started) continue;
+        const mine = jarCookies(jar);
+        for (const c of mine.filter(touched(added))) engine.send({ cmd: "cookie-del", jar, ...toWire(c) });
+        for (const c of mine.filter(touched(removed))) engine.send({ cmd: "cookie-set", jar, ...toWire(c) });
+      }
+    }
+  }
+
+  return { start, fromEngine, endPrivate, separateChanged };
 })();
 
 // ------------------------------------------------------------ public API --
@@ -635,6 +706,12 @@ export const HybridHost = {
 
   failureOf(name) {
     return engines[name]?.failure || (engines[name]?.available ? null : `The ${ENGINES[name].label} engine isn't installed.`);
+  },
+
+  // Whether |name|'s own sandbox is on, as the engine reported when it
+  // started: true, false, or null if it hasn't started (or didn't say).
+  sandboxOf(name) {
+    return engines[name]?.sandbox ?? null;
   },
 
   // A browser window joins. |handler| receives onEvent(event),
@@ -703,6 +780,31 @@ export const HybridHost = {
     tabOwner.delete(id);
   },
 
+  // ---- separate sites
+  separateSites() {
+    return [...Separate.sites].sort();
+  },
+
+  isSeparate(site) {
+    return !!site && Separate.sites.has(site);
+  },
+
+  // The jar an engine tab showing |site| uses.
+  jarFor(site, isPrivate) {
+    if (this.isSeparate(site)) return (isPrivate ? "private-site:" : "site:") + site;
+    return isPrivate ? "private" : "normal";
+  },
+
+  // Keep |site|'s sign-ins separate from Firefox's, or stop. Callers never
+  // do this from private windows (it would record a site visited there).
+  setSeparate(site, on) {
+    if (!site || on === this.isSeparate(site)) return;
+    const list = new Set(Separate.sites);
+    if (on) list.add(site);
+    else list.delete(site);
+    Services.prefs.setStringPref(SEPARATE_PREF, JSON.stringify([...list].sort()));
+  },
+
   send(engine, obj) {
     engines[engine]?.send(obj);
   },
@@ -722,6 +824,7 @@ export const HybridHost = {
         restarts: e.restarts,
         ready: e.ready,
         failure: e.failure,
+        sandbox: e.sandbox,
         attached: [...e.attached],
         pending: e.pending.length,
         jars: e.jars,
@@ -732,7 +835,7 @@ export const HybridHost = {
   // Ask an engine for its latest cookies and wait until Firefox has them.
   flushCookies(name, jar = "normal", timeoutMs = 2000) {
     const engine = engines[name];
-    if (!engine?.proc || !engine.ready || !engine.jars[jar].ready) return Promise.resolve();
+    if (!engine?.proc || !engine.ready || !engine.jars[jar]?.ready) return Promise.resolve();
     return new Promise(resolve => {
       const req = nextReq++;
       const key = `${name}:${req}`;
@@ -761,3 +864,30 @@ Services.obs.addObserver(
   },
   "last-pb-context-exited"
 );
+
+// The list changed (here, or through about:config / a policy): re-mirror the
+// affected cookies, have every window reopen engine tabs whose jar no longer
+// matches, then forget the profiles of sites that are shared again.
+Services.prefs.addObserver(SEPARATE_PREF, async () => {
+  const before = Separate.sites;
+  Separate.load();
+  const added = new Set([...Separate.sites].filter(x => !before.has(x)));
+  const removed = new Set([...before].filter(x => !Separate.sites.has(x)));
+  if (!added.size && !removed.size) return;
+  log("separate sites:", [...Separate.sites].join(", ") || "(none)");
+  CookieSync.separateChanged(added, removed);
+  await Promise.all([...windows.values()].map(async w => {
+    try {
+      await w.handler.onSeparateChanged?.();
+    } catch (e) {
+      console.error("[hybrid] reopening tabs for separate sites failed", e);
+    }
+  }));
+  for (const site of removed) {
+    for (const engine of Object.values(engines)) {
+      if (!engine.proc) continue;
+      engine.send({ cmd: "jar-end", jar: "site:" + site });
+      engine.send({ cmd: "jar-end", jar: "private-site:" + site });
+    }
+  }
+});

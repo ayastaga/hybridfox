@@ -34,6 +34,14 @@
     blink: "Chromium engine (Blink)",
     webkit: "WebKit engine (Safari’s)",
   };
+  // Added to the engine button's tooltip when the engine says its sandbox
+  // is off (the button's label then ends in "no sandbox").
+  const NO_SANDBOX_TIP = {
+    blink:
+      " Chromium’s sandbox is off, so a page that takes over Chromium isn’t contained: " +
+      "see “Chromium’s sandbox” in the README to turn it on.",
+    webkit: " WebKit’s sandbox is off, so a page that takes over WebKit isn’t contained.",
+  };
 
   let winId = null; // assigned when this window registers, at the end
   let overlayOpen = false;
@@ -106,7 +114,8 @@
           relatedToCurrent: true,
           ownerTab: opener,
         });
-        adopt(newTab, ev.engine, ev.id, ev.url);
+        // Popups share their opener's profile in the engine.
+        adopt(newTab, ev.engine, ev.id, ev.url, opener?._hybrid?.jar);
         break;
       }
       case "closed":
@@ -149,7 +158,7 @@
       h.dialogs = 0;
       h.visible = tab.selected && !overlayOpen;
       h.rect = contentRect();
-      send(engine, { cmd: "create", id: h.id, win: winId, jar: JAR, url: h.url, visible: h.visible, ...h.rect });
+      send(engine, { cmd: "create", id: h.id, win: winId, jar: h.jar, url: h.url, visible: h.visible, ...h.rect });
       if (h.zoom !== 1) send(engine, { cmd: "zoom", id: h.id, level: Math.log(h.zoom) / Math.log(1.2) });
       if (tab.selected) send(engine, { cmd: "focus", id: h.id });
     }
@@ -262,7 +271,10 @@
   function markTab(tab) {
     const e = tab._hybrid.engine;
     tab.setAttribute("hybrid-engine", e);
-    tab.setAttribute("tooltiptext", MENU_LABEL[e] + (isPrivate ? ", private" : ""));
+    tab.setAttribute(
+      "tooltiptext",
+      MENU_LABEL[e] + (isPrivate ? ", private" : "") + (isSeparateJar(tab._hybrid.jar) ? ", separate sign-ins" : "")
+    );
   }
 
   function unmarkTab(tab) {
@@ -273,7 +285,9 @@
     let label = LABEL[h.engine];
     if (engineFailures[h.engine]) return `${label} · stopped`;
     if (h.zoom !== 1) label += ` ${Math.round(h.zoom * 100)}%`;
+    if (isSeparateJar(h.jar)) label += " · separate";
     if (h.blocked) label += ` · ${h.blocked} blocked`;
+    if (HybridHost.sandboxOf(h.engine) === false) label += " · no sandbox";
     return label;
   }
 
@@ -323,6 +337,21 @@
     if (engine) rules[site] = engine;
     else delete rules[site];
     Services.prefs.setStringPref(RULES_PREF, JSON.stringify(rules));
+  }
+
+  // ---- separate sites ("keep example.com's sign-ins separate"): its engine
+  // tabs use a jar of their own and its cookies are never mirrored with
+  // Firefox's (see HybridHost).
+  function jarFor(url) {
+    return HybridHost.jarFor(siteOf(url), isPrivate);
+  }
+  function isSeparateJar(jar) {
+    return !!jar && jar !== JAR;
+  }
+  function setSeparate(site, on) {
+    // Never record sites from private windows.
+    if (!site || isPrivate) return;
+    HybridHost.setSeparate(site, on);
   }
 
   // ------------------------------------------------- the placeholder page --
@@ -522,9 +551,10 @@
   // ---------------------------------------------------- engine switching --
 
   // A popup the engine already created: give it this tab.
-  function adopt(tab, engine, id, url) {
+  function adopt(tab, engine, id, url, jar) {
     usedEngines.add(engine);
     tab._hybrid = newState(engine, id, webURL(url || "about:blank"), url, false);
+    tab._hybrid.jar = jar || JAR;
     tabsById.set(id, tab);
     markTab(tab);
     geckoLoad(tab.linkedBrowser, "about:blank");
@@ -544,11 +574,13 @@
     usedEngines.add(engine);
     const id = HybridHost.allocTabId(winId, engine);
     const visible = tab.selected && !overlayOpen;
+    const jar = jarFor(url);
     tab._hybrid = newState(engine, id, url, tab.label, visible);
+    tab._hybrid.jar = jar;
     tabsById.set(id, tab);
     markTab(tab);
     geckoLoad(tab.linkedBrowser, "about:blank");
-    send(engine, { cmd: "create", id, win: winId, jar: JAR, url, visible, ...contentRect() });
+    send(engine, { cmd: "create", id, win: winId, jar, url, visible, ...contentRect() });
     persist(tab);
     if (tab.selected) {
       updateChrome();
@@ -558,11 +590,12 @@
     }
   }
 
-  // Leave the current engine, pulling its latest cookies into Firefox first.
+  // Leave the current engine, pulling its latest cookies into Firefox first
+  // (a separate site's jar is never mirrored, so there is nothing to pull).
   async function leaveEngine(tab) {
     const h = tab._hybrid;
     h.switching = true;
-    await HybridHost.flushCookies(h.engine, JAR);
+    if (h.jar === JAR) await HybridHost.flushCookies(h.engine, JAR);
     if (tab._hybrid !== h) return null;
     send(h.engine, { cmd: "close", id: h.id });
     tabsById.delete(h.id);
@@ -589,6 +622,29 @@
       updateChrome();
       tab.linkedBrowser.focus();
     }
+  }
+
+  // Reopen an engine tab in the same engine, in the jar its address calls
+  // for (a site became separate or shared, or the address bar went from a
+  // separate site to another one).
+  async function reopenInJar(tab, url) {
+    const h = tab?._hybrid;
+    if (!h || h.switching) return;
+    const old = await leaveEngine(tab);
+    if (!old) return;
+    log(`reopening ${LABEL[old.engine]} tab`, old.id, "in jar", jarFor(url || old.url));
+    openInEngine(tab, old.engine, url || old.url);
+  }
+
+  // Sites became separate or shared again: reopen tabs whose jar changed.
+  async function onSeparateChanged() {
+    const moves = [];
+    for (const tab of [...tabsById.values()]) {
+      const h = tab._hybrid;
+      if (h && !h.switching && h.jar !== jarFor(h.url)) moves.push(reopenInJar(tab));
+    }
+    await Promise.all(moves);
+    updateChrome();
   }
 
   async function switchEngine(tab, engine, url) {
@@ -725,7 +781,10 @@
         ? engineFailures[h.engine]
         : h
         ? `This tab runs on the ${MENU_LABEL[h.engine]}, with Firefox’s tracking protection and Safe Browsing` +
-            (h.blocked ? ` (${h.blocked} blocked on this page)` : "") + ". Click to choose an engine (Ctrl+Alt+E cycles)."
+            (h.blocked ? ` (${h.blocked} blocked on this page)` : "") +
+            (isSeparateJar(h.jar) ? ", and sign-ins kept separate from Firefox’s" : "") +
+            ". Click to choose an engine (Ctrl+Alt+E cycles)." +
+            (HybridHost.sandboxOf(h.engine) === false ? NO_SANDBOX_TIP[h.engine] : "")
         : "This tab runs on Firefox’s engine. Click to choose an engine (Ctrl+Alt+E cycles)."
     );
     if (!h) return;
@@ -793,7 +852,15 @@
     if (h.lastRedirect === spec && now - h.lastRedirectAt < 2000) return;
     h.lastRedirect = spec;
     h.lastRedirectAt = now;
-    h.url = webURL(spec);
+    const url = webURL(spec);
+    // Typed addresses, bookmarks and history go to the jar their site calls
+    // for. (Links followed inside the page stay in the tab's jar, so sign-in
+    // redirects through other sites keep working.)
+    if (url !== "about:blank" && jarFor(url) !== h.jar) {
+      reopenInJar(tab, url);
+      return;
+    }
+    h.url = url;
     send(h.engine, { cmd: "navigate", id: h.id, url: h.url });
     refreshSoon(tab);
   }
@@ -960,8 +1027,16 @@
     const ruleItem = document.createXULElement("menuitem");
     ruleItem.id = "hybrid-site-rule";
     ruleItem.setAttribute("type", "checkbox");
+    const separateItem = document.createXULElement("menuitem");
+    separateItem.id = "hybrid-separate-site";
+    separateItem.setAttribute("type", "checkbox");
+    separateItem.setAttribute(
+      "tooltiptext",
+      "Engine tabs for this site get their own sign-ins: Firefox’s cookies for it aren’t shared with " +
+        "other engines, and theirs don’t come back. They last until the browser closes."
+    );
     const sep = document.createXULElement("menuseparator");
-    tabMenu.prepend(menu, ruleItem, sep);
+    tabMenu.prepend(menu, ruleItem, separateItem, sep);
 
     const tabSite = tab => siteOf(tab._hybrid ? tab._hybrid.url : tab.linkedBrowser.currentURI?.spec || "");
     // The rule offered: the tab's own engine, or Chromium's for Gecko tabs.
@@ -974,6 +1049,15 @@
       ruleItem.hidden = !site || isPrivate || !!HybridHost.failureOf(engine);
       ruleItem.setAttribute("label", `Always Open ${site} with ${MENU_LABEL[engine]}`);
       ruleItem.toggleAttribute("checked", ruleFor(site) === engine);
+      separateItem.hidden = !site || isPrivate;
+      separateItem.setAttribute("label", `Keep ${site} Sign-ins Separate from Firefox`);
+      separateItem.toggleAttribute("checked", HybridHost.isSeparate(site));
+    });
+    separateItem.addEventListener("command", () => {
+      const site = tabSite(contextTab());
+      const on = !HybridHost.isSeparate(site);
+      setSeparate(site, on);
+      log(on ? "separate site added:" : "separate site removed:", site);
     });
     ruleItem.addEventListener("command", () => {
       const tab = contextTab();
@@ -1227,6 +1311,7 @@
             selected: tab.selected,
             engine: h ? h.engine : "gecko",
             id: h?.id ?? null,
+            jar: h?.jar ?? null,
             url: h ? h.url : tab.linkedBrowser.currentURI?.spec,
             title: h ? h.title : tab.label,
             loading: h ? h.loading : tab.hasAttribute("busy"),
@@ -1259,6 +1344,8 @@
       },
       setRule: (site, engine) => setRule(site, engine),
       rules: () => getRules(),
+      setSeparate: (site, on) => setSeparate(site, on),
+      separateSites: () => HybridHost.separateSites(),
       probe: (url, type) => probe({ id: gBrowser.selectedTab._hybrid?.id, url, type }),
     };
   }
@@ -1269,7 +1356,7 @@
 
   winId = HybridHost.registerWindow(
     window,
-    { onEvent: onHostEvent, onEngineFail, onEngineRestart, probe },
+    { onEvent: onHostEvent, onEngineFail, onEngineRestart, onSeparateChanged, probe },
     isPrivate
   );
   updateChrome();
