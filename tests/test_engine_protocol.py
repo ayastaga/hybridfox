@@ -34,6 +34,16 @@ def test_start_and_attach(engine, start_host, parent):
     assert attached["focusProxy"] is True
 
 
+def test_ready_reports_sandbox_state(engine, start_host):
+    """Each host says whether its engine's sandbox is on, so the browser can
+    show it. The tests start hosts with HYBRID_NO_SANDBOX=1 (hostlib.py)."""
+    h = start_host(engine)
+    ready = next(e for e in h.events if e["event"] == "ready")
+    assert isinstance(ready["sandbox"], bool), ready
+    if engine == "blink":
+        assert ready["sandbox"] is False, ready
+
+
 def test_marker_applied_late_still_attaches(engine, parent):
     """Firefox may retitle its window while an engine looks for the marker
     (so the shell re-applies it); the host must keep looking until it shows."""

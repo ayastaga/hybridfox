@@ -34,6 +34,14 @@
     blink: "Chromium engine (Blink)",
     webkit: "WebKit engine (Safari’s)",
   };
+  // Added to the engine button's tooltip when the engine says its sandbox
+  // is off (the button's label then ends in "no sandbox").
+  const NO_SANDBOX_TIP = {
+    blink:
+      " Chromium’s sandbox is off, so a page that takes over Chromium isn’t contained: " +
+      "see “Chromium’s sandbox” in the README to turn it on.",
+    webkit: " WebKit’s sandbox is off, so a page that takes over WebKit isn’t contained.",
+  };
 
   let winId = null; // assigned when this window registers, at the end
   let overlayOpen = false;
@@ -262,6 +270,7 @@
     if (h.zoom !== 1) label += ` ${Math.round(h.zoom * 100)}%`;
     if (isSeparateJar(h.jar)) label += " · separate";
     if (h.blocked) label += ` · ${h.blocked} blocked`;
+    if (HybridHost.sandboxOf(h.engine) === false) label += " · no sandbox";
     return label;
   }
 
@@ -754,7 +763,8 @@
         ? `This tab runs on the ${MENU_LABEL[h.engine]}, with Firefox’s tracking protection and Safe Browsing` +
             (h.blocked ? ` (${h.blocked} blocked on this page)` : "") +
             (isSeparateJar(h.jar) ? ", and sign-ins kept separate from Firefox’s" : "") +
-            ". Click to choose an engine (Ctrl+Alt+E cycles)."
+            ". Click to choose an engine (Ctrl+Alt+E cycles)." +
+            (HybridHost.sandboxOf(h.engine) === false ? NO_SANDBOX_TIP[h.engine] : "")
         : "This tab runs on Firefox’s engine. Click to choose an engine (Ctrl+Alt+E cycles)."
     );
     if (!h) return;

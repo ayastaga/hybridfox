@@ -423,7 +423,7 @@ def test_tracking_protection_blocks_trackers_in_blink(browser, site):
     hit = next(b for b in t["blockedLog"] if "itisatracker.org" in b["url"])
     assert hit["reason"] == "tracking", hit
     assert not any("example.org" in b["url"] for b in t["blockedLog"])  # not a tracker
-    assert browser.m.js("return HybridTest.engineButton().label").startswith("Blink · ")
+    assert " blocked" in browser.m.js("return HybridTest.engineButton().label")
 
 
 # ----------------------------------------------------------------- browser UI --
@@ -438,10 +438,26 @@ def test_refusal_bar_offers_chromium(browser, site):
 def test_engine_zoom_uses_firefox_steps(browser, site):
     i = browser.m.js("return HybridTest.openTab(arguments[0], 'blink')", site.url("/red"))
     browser.wait_tab(i, lambda t: t["engine"] == "blink" and not t["loading"], what="Blink tab")
+    # The tests run Chromium without its sandbox, and the button says so.
     browser.m.js("FullZoom.enlarge()")
-    assert browser.m.js("return HybridTest.engineButton().label") == "Blink 110%"
+    assert browser.m.js("return HybridTest.engineButton().label") == "Blink 110% · no sandbox"
     browser.m.js("FullZoom.reset()")
-    assert browser.m.js("return HybridTest.engineButton().label") == "Blink"
+    assert browser.m.js("return HybridTest.engineButton().label") == "Blink · no sandbox"
+
+
+def test_engine_button_says_sandbox_is_off(browser, site):
+    """The launcher's warning about Chromium's sandbox only reaches a
+    terminal; the engine button repeats what the engine itself reported.
+    (browserlib.py starts the browser with HYBRID_NO_SANDBOX=1.)"""
+    i = browser.m.js("return HybridTest.openTab(arguments[0], 'blink')", site.url("/"))
+    browser.wait_tab(i, lambda t: t["engine"] == "blink" and not t["loading"], what="Blink tab")
+    assert blink_state(browser)["sandbox"] is False
+    button = browser.m.js("return HybridTest.engineButton()")
+    assert button["label"] == "Blink · no sandbox", button
+    assert "sandbox is off" in button["tooltip"], button
+    # A Gecko tab's button doesn't mention it.
+    browser.m.js("HybridTest.openTab(arguments[0])", site.url("/"))
+    assert browser.m.js("return HybridTest.engineButton().label") == "Gecko"
 
 
 def test_engine_visits_go_to_firefox_history(browser, site):

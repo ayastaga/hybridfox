@@ -1502,6 +1502,9 @@ void AppendFlags(CefRefPtr<CefCommandLine> command_line, const std::string& all)
   }
 }
 
+// Set in main() from HYBRID_NO_SANDBOX, before CEF starts.
+bool g_no_sandbox = false;
+
 class HostApp : public CefApp, public CefBrowserProcessHandler {
  public:
   CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override {
@@ -1532,7 +1535,14 @@ class HostApp : public CefApp, public CefBrowserProcessHandler {
     std::thread(StdinThread).detach();
     CookiePollTick();
     PollPointer();
-    Emit(Event("ready"));
+    // Tell the shell whether Chromium's sandbox is on, so the browser can
+    // say so instead of only the launcher's terminal. It is off when the
+    // launcher set HYBRID_NO_SANDBOX or HYBRID_CHROMIUM_FLAGS has
+    // --no-sandbox. (Asked for but unusable, Chromium exits instead.)
+    auto ready = Event("ready");
+    ready->SetBool("sandbox", !g_no_sandbox &&
+        !CefCommandLine::GetGlobalCommandLine()->HasSwitch("no-sandbox"));
+    Emit(ready);
   }
 
  private:
@@ -1617,7 +1627,8 @@ int main(int argc, char* argv[]) {
     CefString(&settings.resources_dir_path) = dir;
     CefString(&settings.locales_dir_path) = dir + "/locales";
   }
-  settings.no_sandbox = std::getenv("HYBRID_NO_SANDBOX") != nullptr;
+  g_no_sandbox = std::getenv("HYBRID_NO_SANDBOX") != nullptr;
+  settings.no_sandbox = g_no_sandbox;
   settings.multi_threaded_message_loop = false;
   settings.log_severity = LOGSEVERITY_WARNING;
   std::string root;

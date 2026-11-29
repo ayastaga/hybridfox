@@ -1139,7 +1139,13 @@ int main(int argc, char **argv) {
   g_io_add_watch(in, G_IO_IN | G_IO_HUP | G_IO_ERR, on_stdin, NULL);
   g_timeout_add(1000, poll_tick, NULL);
   g_timeout_add(30, poll_pointer, NULL);
-  emit(event("ready", -1));
+  /* Tell the shell whether WebKit's sandbox is on. Asked of a context made
+   * the way get_jar() makes them, so it is what tabs will get. */
+  WebKitWebContext *probe = webkit_web_context_new_ephemeral();
+  JsonBuilder *ready = event("ready", -1);
+  add_bool(ready, "sandbox", webkit_web_context_get_sandbox_enabled(probe));
+  g_object_unref(probe);
+  emit(ready);
   gtk_main();
   fflush(stdout);
   return 0;

@@ -99,6 +99,15 @@ sudo chown root:root engine/build/out/chrome-sandbox
 sudo chmod 4755 engine/build/out/chrome-sandbox
 ```
 
+The browser says so too, since a terminal warning is easy to miss (and
+never seen when starting from the app menu): each engine reports whether
+its sandbox is on when it starts, and while it's off the engine button reads
+"Blink · no sandbox", with the reason in its tooltip. The same goes for
+WebKit tabs: HybridFox doesn't turn on WebKitGTK's sandbox yet.
+*Tests:* `test_ready_reports_sandbox_state`,
+`test_engine_button_says_sandbox_is_off`. Untested: the button with the
+sandbox on, and WebKit's label.
+
 The automated tests run without the sandbox (`HYBRID_NO_SANDBOX=1`): CI
 runners restrict user namespaces too.
 
@@ -424,6 +433,8 @@ and Fedora or Arch.
   doesn't let the placeholder take on the page's address.
 - WebKit tabs get Safe Browsing on page loads, but not yet tracking
   protection or extension filtering of the requests inside pages.
+- WebKit tabs run without WebKitGTK's sandbox: HybridFox doesn't turn it on
+  yet. The engine button shows "WebKit · no sandbox" while that is so.
 - WebKit matches Firefox's scale with zoom on fractional display scales, so
   images can look slightly soft there.
 - Sites stored in Chromium (localStorage, IndexedDB) are forgotten when the

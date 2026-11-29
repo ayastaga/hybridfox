@@ -58,6 +58,7 @@ class Engine {
     this.starting = false;
     this.ready = false;
     this.failure = null;
+    this.sandbox = null; // the engine's own sandbox: true, false, or null until it says
     this.pending = [];
     this.attached = new Set();
     this.attaching = new Set();
@@ -297,6 +298,8 @@ function onEngineLine(engine, line) {
   switch (ev.event) {
     case "ready":
       engine.ready = true;
+      engine.sandbox = typeof ev.sandbox === "boolean" ? ev.sandbox : null;
+      if (engine.sandbox === false) log(`${engine.info.label} engine is running without its sandbox`);
       CookieSync.start(engine, "normal");
       if ([...windows.values()].some(w => w.isPrivate)) CookieSync.start(engine, "private");
       engine.write({ cmd: "bridge-mode", extensions: Bridge.active });
@@ -705,6 +708,12 @@ export const HybridHost = {
     return engines[name]?.failure || (engines[name]?.available ? null : `The ${ENGINES[name].label} engine isn't installed.`);
   },
 
+  // Whether |name|'s own sandbox is on, as the engine reported when it
+  // started: true, false, or null if it hasn't started (or didn't say).
+  sandboxOf(name) {
+    return engines[name]?.sandbox ?? null;
+  },
+
   // A browser window joins. |handler| receives onEvent(event),
   // onEngineFail(engine, message), onEngineRestart(engine) (the engine
   // crashed and a new process is starting: reopen its tabs) and
@@ -815,6 +824,7 @@ export const HybridHost = {
         restarts: e.restarts,
         ready: e.ready,
         failure: e.failure,
+        sandbox: e.sandbox,
         attached: [...e.attached],
         pending: e.pending.length,
         jars: e.jars,
