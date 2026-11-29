@@ -61,6 +61,9 @@ class Browser:
                 "HYBRID_NO_SANDBOX": "1",
                 # See hostlib.Host: off unless asked for.
                 "HYBRID_WEBKIT_SANDBOX": os.environ.get("HYBRID_WEBKIT_SANDBOX", "0"),
+                # Engine tabs open without the missing-sandbox bar, as they
+                # did before it existed; tests of the bar set "0".
+                "HYBRID_ALLOW_NO_SANDBOX": os.environ.get("HYBRID_ALLOW_NO_SANDBOX", "1"),
                 "HYBRID_CHROMIUM_FLAGS": os.environ.get("HYBRID_CHROMIUM_FLAGS", "--disable-gpu"),
                 **(env or {}),
             },

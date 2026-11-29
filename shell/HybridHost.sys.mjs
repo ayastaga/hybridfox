@@ -66,6 +66,8 @@ class Engine {
     this.quitting = false; // we asked it to quit
     this.crashes = []; // when it exited unexpectedly (ms), for the restart limit
     this.restarts = 0;
+    // sandboxState() callers waiting for the first "ready".
+    this.readyWaiters = [];
   }
 
   get available() {
@@ -200,6 +202,7 @@ class Engine {
 
   fail(msg) {
     this.failure = msg;
+    for (const done of this.readyWaiters.splice(0)) done(null);
     console.error("[hybrid]", msg);
     for (const w of windows.values()) {
       try {
@@ -299,6 +302,7 @@ function onEngineLine(engine, line) {
     case "ready":
       engine.ready = true;
       engine.sandbox = typeof ev.sandbox === "boolean" ? ev.sandbox : null;
+      for (const done of engine.readyWaiters.splice(0)) done(engine.sandbox);
       if (engine.sandbox === false) log(`${engine.info.label} engine is running without its sandbox`);
       CookieSync.start(engine, "normal");
       if ([...windows.values()].some(w => w.isPrivate)) CookieSync.start(engine, "private");
@@ -413,6 +417,12 @@ setInterval(() => Bridge.refresh(), 3000);
 // are allowed so browsing never becomes impossible. HYBRID_FAIL_OPEN=1 allows
 // both, as earlier versions did.
 const FAIL_OPEN = !!env.get("HYBRID_FAIL_OPEN");
+
+// Engines whose missing sandbox the user has agreed to for this run (the
+// bar shown before the first such tab). HYBRID_ALLOW_NO_SANDBOX=1 agrees in
+// advance.
+const acceptedNoSandbox = new Set();
+const ALLOW_NO_SANDBOX = env.get("HYBRID_ALLOW_NO_SANDBOX") === "1";
 const NO_VERDICT = "no verdict";
 const noVerdictFor = ev => (ev.kind === "resource" && !FAIL_OPEN ? NO_VERDICT : "");
 
@@ -714,6 +724,25 @@ export const HybridHost = {
     return engines[name]?.sandbox ?? null;
   },
 
+  // Like sandboxOf(), but starts the engine for |winId| and waits for it to
+  // say. null if it can't start.
+  async sandboxState(name, winId) {
+    const engine = engines[name];
+    if (!engine || engine.failure) return null;
+    this.use(name, winId);
+    if (engine.failure) return null;
+    if (engine.ready) return engine.sandbox;
+    return new Promise(resolve => engine.readyWaiters.push(resolve));
+  },
+
+  noSandboxAccepted(name) {
+    return ALLOW_NO_SANDBOX || acceptedNoSandbox.has(name);
+  },
+
+  acceptNoSandbox(name) {
+    acceptedNoSandbox.add(name);
+  },
+
   // A browser window joins. |handler| receives onEvent(event),
   // onEngineFail(engine, message), onEngineRestart(engine) (the engine
   // crashed and a new process is starting: reopen its tabs) and
@@ -825,6 +854,7 @@ export const HybridHost = {
         ready: e.ready,
         failure: e.failure,
         sandbox: e.sandbox,
+        noSandboxAccepted: ALLOW_NO_SANDBOX || acceptedNoSandbox.has(e.name),
         attached: [...e.attached],
         pending: e.pending.length,
         jars: e.jars,

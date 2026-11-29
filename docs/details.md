@@ -119,12 +119,26 @@ whether its sandbox is on when it starts, and while it's off the engine
 button reads "Blink · no sandbox" or "WebKit · no sandbox", with the reason
 in its tooltip.
 *Tests:* `test_ready_reports_sandbox_state`,
-`test_engine_button_says_sandbox_is_off`. Untested: the button with a
-sandbox on, and WebKit's label.
+`test_engine_button_says_sandbox_is_off`,
+`test_sandboxed_webkit_tab_opens_without_asking` (the button with WebKit's
+sandbox on; skipped where `bwrap` can't make one). Untested: WebKit's
+"no sandbox" label.
+
+**And asks first.** The first tab that would move to an engine without its
+sandbox doesn't, until you agree: a bar on the tab says the sandbox is off,
+with *Open Anyway*. Agreeing holds for that engine in every window until the
+browser closes, and opens every tab waiting behind the bar; closing the bar
+leaves the tab where it was. Site rules, links, menus and restored sessions
+all wait the same way. `HYBRID_ALLOW_NO_SANDBOX=1` agrees in advance.
+*Tests:* `test_first_unsandboxed_tab_asks_once`,
+`test_site_rule_waits_for_the_sandbox_answer`. Untested: clicking the bar's
+button (the tests use the test hook), and restored sessions.
 
 The automated tests run both engines without their sandboxes
 (`HYBRID_NO_SANDBOX=1`, `HYBRID_WEBKIT_SANDBOX=0`), apart from the WebKit
-sandbox tests above: CI runners restrict user namespaces. To run the whole
+sandbox tests above: CI runners restrict user namespaces. They also agree
+to that in advance (`HYBRID_ALLOW_NO_SANDBOX=1`), apart from the tests of
+the bar. To run the whole
 suite with WebKit's sandbox where it works, set
 `HYBRID_WEBKIT_SANDBOX=auto` before `pytest`.
 

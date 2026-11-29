@@ -44,6 +44,15 @@
       " WebKit’s sandbox is off, so a page that takes over WebKit isn’t contained: " +
       "bubblewrap (bwrap) can’t create one on this system, see “Sandboxes” in docs/details.md.",
   };
+  // The bar shown before the first tab that would run without its sandbox.
+  const NO_SANDBOX_ASK = {
+    blink:
+      "Chromium’s sandbox is off on this system, so a page that takes over Chromium isn’t contained. " +
+      "See “Sandboxes” in docs/details.md to turn it on.",
+    webkit:
+      "WebKit’s sandbox is off on this system (bubblewrap can’t create one), " +
+      "so a page that takes over WebKit isn’t contained.",
+  };
 
   let winId = null; // assigned when this window registers, at the end
   let overlayOpen = false;
@@ -681,6 +690,11 @@
       log(MENU_LABEL[engine], "unavailable:", engineFailures[engine] || HybridHost.failureOf(engine));
       return;
     }
+    // Asked before leaving the current engine, so a tab isn't torn down
+    // while the user decides.
+    if (!(await sandboxAllows(tab, engine, url))) return;
+    // The tab may have closed or changed engine while the engine started.
+    if (tab.closing || !tab.linkedBrowser || (tab._hybrid?.engine || "gecko") !== current) return;
     if (tab._hybrid) {
       if (tab._hybrid.switching) return;
       const h = await leaveEngine(tab);
@@ -1105,6 +1119,74 @@
     for (const entry of [...h.permissionBars.values()]) entry.drop();
   }
 
+  // ------------------------------------------------------ sandbox consent --
+  // Where an engine can't sandbox its pages, the first tab that would move
+  // to it waits behind a bar until the user agrees, once per browser run
+  // (HybridHost keeps the answer for all windows). Closing the bar leaves
+  // the tab where it was. Tabs already in the engine (reopened in another
+  // jar, popups) aren't asked about: openInEngine isn't gated, only
+  // switchEngine.
+  const waitingForSandbox = new Map(); // tab -> { engine, url, value }
+
+  async function sandboxAllows(tab, engine, url) {
+    const state = await HybridHost.sandboxState(engine, winId);
+    if (state !== false || HybridHost.noSandboxAccepted(engine)) return true;
+    askNoSandbox(tab, engine, url);
+    return false;
+  }
+
+  async function askNoSandbox(tab, engine, url) {
+    const waiting = waitingForSandbox.get(tab);
+    if (waiting?.engine === engine) {
+      waiting.url = url; // asked again, maybe for another address
+      return;
+    }
+    if (waiting) dropSandboxBar(tab);
+    const value = `hybrid-no-sandbox-${engine}`;
+    const entry = { engine, url, value };
+    waitingForSandbox.set(tab, entry);
+    const box = gBrowser.getNotificationBox(tab.linkedBrowser);
+    try {
+      await box.appendNotification(
+        value,
+        {
+          label: NO_SANDBOX_ASK[engine],
+          priority: box.PRIORITY_WARNING_HIGH,
+          eventCallback: why => {
+            if ((why === "removed" || why === "dismissed") && waitingForSandbox.get(tab) === entry) {
+              waitingForSandbox.delete(tab);
+            }
+          },
+        },
+        [{ label: "Open Anyway", accessKey: "O", callback: () => openAnyway(engine) }]
+      );
+    } catch (e) {
+      log("could not ask about the missing sandbox", e);
+      if (waitingForSandbox.get(tab) === entry) waitingForSandbox.delete(tab);
+    }
+  }
+
+  function dropSandboxBar(tab) {
+    const entry = waitingForSandbox.get(tab);
+    if (!entry) return;
+    waitingForSandbox.delete(tab);
+    try {
+      const box = gBrowser.getNotificationBox(tab.linkedBrowser);
+      const bar = box.getNotificationWithValue(entry.value);
+      if (bar) box.removeNotification(bar);
+    } catch (e) {}
+  }
+
+  function openAnyway(engine) {
+    HybridHost.acceptNoSandbox(engine);
+    log(`opening ${LABEL[engine]} tabs without the engine's sandbox, as agreed`);
+    for (const [tab, entry] of [...waitingForSandbox]) {
+      if (entry.engine !== engine) continue;
+      dropSandboxBar(tab);
+      switchEngine(tab, engine, entry.url);
+    }
+  }
+
   // Firefox's own "this tab is using the camera" mark on the tab.
   function markSharing(tab) {
     const m = tab._hybrid?.media;
@@ -1407,6 +1489,7 @@
 
   gBrowser.tabContainer.addEventListener("TabClose", e => {
     const tab = e.target;
+    waitingForSandbox.delete(tab);
     const h = tab._hybrid;
     if (!h) return;
     send(h.engine, { cmd: "close", id: h.id });
@@ -1493,6 +1576,15 @@
       }),
       host: () => HybridHost.debugState(),
       // Answer a camera/microphone bar as its buttons do.
+      // Tabs waiting behind the missing-sandbox bar.
+      noSandboxBars() {
+        return [...waitingForSandbox].map(([tab, w]) => ({
+          index: tabIndex(tab),
+          engine: w.engine,
+          shown: !!gBrowser.getNotificationBox(tab.linkedBrowser).getNotificationWithValue(w.value),
+        }));
+      },
+      openAnyway: engine => openAnyway(engine),
       answerPermission(index, value, allow, remember) {
         const entry = tabAt(index)._hybrid?.permissionBars.get(value);
         if (!entry) return false;

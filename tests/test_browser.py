@@ -460,6 +460,94 @@ def test_engine_button_says_sandbox_is_off(browser, site):
     assert browser.m.js("return HybridTest.engineButton().label") == "Gecko"
 
 
+# ---------------------------------------------------- missing-sandbox bar --
+
+def start_browser(request, tmp_path, site, env):
+    for path in (FIREFOX, HOSTS["blink"]):
+        if not os.access(path, os.X_OK):
+            pytest.skip(f"not built: {path}")
+    b = Browser(tmp_path, request.node.name, env=env)
+    site.reset()
+    return b
+
+
+@pytest.fixture
+def asking_browser(request, tmp_path, site):
+    """A browser that asks before the first tab of an engine without its
+    sandbox (the tests run Chromium without one)."""
+    b = start_browser(request, tmp_path, site, {"HYBRID_ALLOW_NO_SANDBOX": "0"})
+    yield b
+    b.quit()
+
+
+def no_sandbox_bar(b, index, engine):
+    def shown():
+        bars = b.m.js("return HybridTest.noSandboxBars()")
+        return next((x for x in bars if x["index"] == index and x["engine"] == engine and x["shown"]), None)
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        bar = shown()
+        if bar:
+            return bar
+        time.sleep(0.2)
+    raise AssertionError(f"no missing-sandbox bar for tab {index}: {b.m.js('return HybridTest.noSandboxBars()')}")
+
+
+def test_first_unsandboxed_tab_asks_once(asking_browser, site):
+    b = asking_browser
+    i = b.m.js("return HybridTest.openTab(arguments[0])", site.url("/?n=1"))
+    b.wait_tab(i, lambda t: t["url"] == site.url("/?n=1") and not t["loading"], what="Gecko tab")
+    b.m.js("HybridTest.switchEngine('blink', null, arguments[0])", i)
+    no_sandbox_bar(b, i, "blink")
+    time.sleep(1)
+    assert b.tab(i)["engine"] == "gecko"
+    assert not [e for e in site.log() if e["engine"] == "blink"], "Blink loaded the page before the user agreed"
+    assert b.host()["engines"]["blink"]["noSandboxAccepted"] is False
+    b.m.js("HybridTest.openAnyway('blink')")
+    b.wait_tab(i, lambda t: t["engine"] == "blink" and not t["loading"], what="tab moved to Blink")
+    site.wait_for(lambda e: e["engine"] == "blink" and e["query"] == "n=1", what="Blink loading the page")
+    assert not b.m.js("return HybridTest.noSandboxBars()")
+    # Agreed once: the next Blink tab opens without asking.
+    j = b.m.js("return HybridTest.openTab(arguments[0], 'blink')", site.url("/?n=2"))
+    site.wait_for(lambda e: e["engine"] == "blink" and e["query"] == "n=2", what="second Blink tab")
+    assert not b.m.js("return HybridTest.noSandboxBars()")
+    assert b.tab(j)["engine"] == "blink"
+
+
+def test_site_rule_waits_for_the_sandbox_answer(asking_browser, site):
+    b = asking_browser
+    b.m.js("HybridTest.setRule('127.0.0.1', 'blink')")
+    i = b.m.js("return HybridTest.openTab('about:blank')")
+    b.m.js("HybridTest.navigate(arguments[0], arguments[1])", i, site.url("/?n=3"))
+    no_sandbox_bar(b, i, "blink")
+    assert b.tab(i)["engine"] == "gecko"
+    b.m.js("HybridTest.openAnyway('blink')")
+    b.wait_tab(i, lambda t: t["engine"] == "blink" and not t["loading"], what="tab moved to Blink")
+    site.wait_for(lambda e: e["engine"] == "blink" and e["query"] == "n=3", what="Blink loading the page")
+
+
+def test_sandboxed_webkit_tab_opens_without_asking(request, tmp_path, site):
+    """Where bubblewrap can sandbox WebKit, there is nothing to ask, and the
+    engine button has no "no sandbox" in it."""
+    needs_webkit()
+    b = start_browser(request, tmp_path, site, {"HYBRID_ALLOW_NO_SANDBOX": "0", "HYBRID_WEBKIT_SANDBOX": "auto"})
+    try:
+        i = b.m.js("return HybridTest.openTab(arguments[0], 'webkit')", site.url("/?n=4"))
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if b.m.js("return HybridTest.noSandboxBars()"):
+                pytest.skip("bubblewrap can't make a sandbox on this machine")
+            if b.tab(i)["engine"] == "webkit":
+                break
+            time.sleep(0.2)
+        b.wait_tab(i, lambda t: t["engine"] == "webkit" and not t["loading"], what="WebKit tab")
+        site.wait_for(lambda e: e["engine"] == "webkit" and e["query"] == "n=4", what="WebKit loading the page")
+        assert b.host()["engines"]["webkit"]["sandbox"] is True
+        assert b.m.js("return HybridTest.engineButton().label") == "WebKit"
+    finally:
+        b.quit()
+
+
 def test_engine_visits_go_to_firefox_history(browser, site):
     url = site.url("/red")
     browser.m.js("return HybridTest.openTab(arguments[0], 'blink')", url)
