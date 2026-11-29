@@ -111,6 +111,7 @@
         if (ev.loading && !h.loading) {
           h.blocked = 0;
           h.blockedLog = [];
+          h.problems = [];
         }
         if (!ev.loading) recordHistory(h);
         if (!ev.loading && h.loading) h.ledThisLoad = false;
@@ -149,6 +150,9 @@
         break;
       case "permission":
         askPermission(tab, ev);
+        break;
+      case "problem":
+        if (h) addProblem(tab, ev);
         break;
       case "media":
         if (!h) break;
@@ -299,6 +303,7 @@
       // microphone}), what was allowed for this visit (origin -> Set of
       // kinds) and the bars still waiting for an answer (value -> entry).
       media: null, allowed: new Map(), permissionBars: new Map(),
+      problems: [], // what went wrong on the page (see "page problems")
     };
   }
 
@@ -323,6 +328,7 @@
     if (h.blocked) label += ` · ${h.blocked} blocked`;
     const using = [h.media?.camera && "camera", h.media?.microphone && "mic"].filter(Boolean);
     if (using.length) label += ` · ${using.join(" + ")} on`;
+    label += problemsSuffix(h.problems);
     if (HybridHost.sandboxOf(h.engine) === false) label += " · no sandbox";
     return label;
   }
@@ -818,7 +824,7 @@
     const tab = gBrowser.selectedTab;
     const h = tab._hybrid;
     engineButton.setAttribute("engine", h ? h.engine : "gecko");
-    engineButton.setAttribute("label", h ? engineLabel(h) : "Gecko");
+    engineButton.setAttribute("label", h ? engineLabel(h) : "Gecko" + problemsSuffix(problemsOf(tab)));
     engineButton.toggleAttribute("failed", !!(h && engineFailures[h.engine]));
     engineButton.setAttribute(
       "tooltiptext",
@@ -933,6 +939,8 @@
         spec = request.QueryInterface(Ci.nsIChannel).originalURI.spec;
       } catch (e) {}
       if (!tab._hybrid) {
+        tab._problems = []; // a new page: its problems start afresh
+        if (tab.selected) updateChrome();
         // Gecko tab: a site rule may send this page to an engine.
         const site = siteOf(spec);
         if (site && tab._hybridManualGecko && tab._hybridManualGecko !== site) tab._hybridManualGecko = null;
@@ -1143,6 +1151,155 @@
     if (!h) return;
     h.allowed.clear();
     for (const entry of [...h.permissionBars.values()]) entry.drop();
+  }
+
+  // -------------------------------------------------------- page problems --
+  // What went wrong on each tab's page: errors nobody caught (kind "error")
+  // and requests that failed or came back with an error status (kind
+  // "request"). Engine tabs get them from their host ("problem" events);
+  // Gecko tabs from Firefox's console and its record of finished requests,
+  // so a compared page has a column for every engine. Requests Firefox's
+  // protections blocked aren't problems. The list belongs to the page: it
+  // empties when the tab starts loading another.
+  //
+  // Everything in an entry comes from the page. It is only ever shown as
+  // text (textContent, labels), never parsed as markup.
+  const MAX_PROBLEMS = 200;
+  const HTML_NS = "http://www.w3.org/1999/xhtml";
+
+  function problemsOf(tab) {
+    return (tab._hybrid ? tab._hybrid.problems : tab._problems) || [];
+  }
+
+  function problemsSuffix(list) {
+    const n = list?.length || 0;
+    return n ? ` · ${n} problem${n === 1 ? "" : "s"}` : "";
+  }
+
+  function addProblem(tab, p) {
+    const list = tab._hybrid ? tab._hybrid.problems : (tab._problems = tab._problems || []);
+    if (list.length >= MAX_PROBLEMS) return;
+    const text = v => (typeof v === "string" ? v.slice(0, 1000) : "");
+    list.push({
+      kind: p.kind === "request" ? "request" : "error",
+      text: text(p.text),
+      source: text(p.source),
+      line: Number.isInteger(p.line) ? p.line : 0,
+      url: text(p.url),
+      status: Number.isInteger(p.status) ? p.status : 0,
+    });
+    if (tab.selected) updateChrome();
+  }
+
+  // A Gecko tab of this window, from a browsing context anywhere in its page.
+  function geckoTabOf(browsingContext) {
+    try {
+      const browser = browsingContext?.top?.embedderElement;
+      const tab = browser && gBrowser.getTabForBrowser(browser);
+      return tab && !tab._hybrid ? tab : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  const consoleListener = {
+    observe(msg) {
+      try {
+        if (!(msg instanceof Ci.nsIScriptError) || msg.isFromChromeContext || !msg.innerWindowID) return;
+        if (msg.flags & (Ci.nsIScriptError.warningFlag | Ci.nsIScriptError.infoFlag)) return;
+        const tab = geckoTabOf(WindowGlobalParent.getByInnerWindowId(msg.innerWindowID)?.browsingContext);
+        if (tab) addProblem(tab, { kind: "error", text: msg.errorMessage, source: msg.sourceName, line: msg.lineNumber });
+      } catch (e) {}
+    },
+  };
+  Services.console.registerListener(consoleListener);
+
+  const requestObserver = {
+    observe(subject) {
+      try {
+        const channel = subject.QueryInterface(Ci.nsIHttpChannel);
+        // Blocked by tracking protection, an extension or the page's own
+        // policy: counted elsewhere, or not a failure.
+        if (channel.loadInfo.requestBlockingReason) return;
+        const tab = geckoTabOf(channel.loadInfo.browsingContext);
+        if (!tab) return;
+        let http = 0;
+        try {
+          http = channel.responseStatus;
+        } catch (e) {} // no response at all
+        if (http >= 400) {
+          addProblem(tab, { kind: "request", text: `HTTP ${http}`, url: channel.URI.spec, status: http });
+        } else if (!Components.isSuccessCode(channel.status) && channel.status !== Cr.NS_BINDING_ABORTED) {
+          addProblem(tab, {
+            kind: "request",
+            text: "network error 0x" + (channel.status >>> 0).toString(16),
+            url: channel.URI.spec,
+          });
+        }
+      } catch (e) {}
+    },
+  };
+  Services.obs.addObserver(requestObserver, "http-on-stop-request");
+
+  window.addEventListener("unload", () => {
+    try {
+      Services.console.unregisterListener(consoleListener);
+      Services.obs.removeObserver(requestObserver, "http-on-stop-request");
+    } catch (e) {}
+  });
+
+  // The panel: the tab's problems, or every member's when it is compared.
+  let problemsPanel = null;
+
+  function fillProblems(tab) {
+    if (!problemsPanel) {
+      problemsPanel = document.createXULElement("panel");
+      problemsPanel.id = "hybrid-problems-panel";
+      problemsPanel.setAttribute("type", "arrow");
+      (document.getElementById("mainPopupSet") || document.documentElement).append(problemsPanel);
+    }
+    const el = (name, text, style) => {
+      const node = document.createElementNS(HTML_NS, name);
+      if (text !== undefined) node.textContent = text;
+      if (style) node.setAttribute("style", style);
+      return node;
+    };
+    const box = el("div", undefined, "width: 560px; max-height: 420px; overflow: auto; padding: 10px; font: message-box;");
+    const group = groupOf(tab);
+    const order = t => ENGINE_ORDER.indexOf(t._hybrid?.engine || "gecko");
+    const tabs = group ? [...group.tabs].sort((a, b) => order(a) - order(b)) : [tab];
+    for (const t of tabs) {
+      const engine = t._hybrid?.engine || "gecko";
+      const list = problemsOf(t);
+      const errors = list.filter(p => p.kind === "error").length;
+      const requests = list.length - errors;
+      const count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+      const section = el("div", undefined, "margin-bottom: 10px;");
+      section.setAttribute("engine", engine);
+      section.append(
+        el(
+          "div",
+          `${LABEL[engine]}: ` + (list.length ? `${count(errors, "error")}, ${count(requests, "failed request")}` : "no problems"),
+          "font-weight: bold; margin-bottom: 4px;"
+        )
+      );
+      for (const p of list.slice(0, 50)) {
+        const where = p.kind === "request" ? p.url : p.source ? `${p.source}${p.line ? ":" + p.line : ""}` : "";
+        const entry = el("div", undefined, "margin: 0 0 4px 8px; overflow-wrap: anywhere;");
+        entry.className = "hybrid-problem";
+        entry.append(el("div", p.text, "font-family: monospace;"));
+        if (where) entry.append(el("div", where, "opacity: 0.7; font-size: 90%;"));
+        section.append(entry);
+      }
+      if (list.length > 50) section.append(el("div", `and ${list.length - 50} more`, "margin-left: 8px; opacity: 0.7;"));
+      box.append(section);
+    }
+    problemsPanel.replaceChildren(box);
+    return problemsPanel;
+  }
+
+  function showProblems(tab) {
+    fillProblems(tab).openPopup(engineButton, "bottomright topright", 0, 0, false, false);
   }
 
   // ---------------------------------------------------- comparing engines --
@@ -1395,6 +1552,11 @@
   const buttonMenu = document.createXULElement("menupopup");
   buttonMenu.id = "hybrid-engine-menu";
   fillEngineMenu(buttonMenu, () => gBrowser.selectedTab);
+  const problemsItem = document.createXULElement("menuitem");
+  problemsItem.id = "hybrid-problems-item";
+  problemsItem.setAttribute("label", "Page Problems…");
+  problemsItem.addEventListener("command", () => showProblems(gBrowser.selectedTab));
+  buttonMenu.append(problemsItem);
   engineButton.append(buttonMenu);
   (document.getElementById("urlbar-container") || gURLBar.textbox).after(engineButton);
 
@@ -1715,6 +1877,7 @@
             loading: h ? h.loading : tab.hasAttribute("busy"),
             dead: tab.hasAttribute("hybrid-dead"),
             visible: h?.visible ?? null, // the engine's view is shown
+            problems: problemsOf(tab),
             compare: tab._compare ? [...tab._compare.tabs].map(tabIndex).sort((a, b) => a - b) : null,
             blocked: h?.blocked ?? 0,
             blockedLog: h?.blockedLog ?? [],
@@ -1753,6 +1916,18 @@
       openAnyway: engine => openAnyway(engine),
       compare: index => compareTab(tabAt(index)).map(tabIndex).sort((a, b) => a - b),
       stopComparing: index => stopComparing(tabAt(index)),
+      // The problems panel for a tab, read back from its DOM.
+      problemsPanel(index) {
+        const panel = fillProblems(tabAt(index));
+        return {
+          markup: panel.querySelectorAll("img, script, iframe").length,
+          sections: [...panel.querySelectorAll("div[engine]")].map(s => ({
+            engine: s.getAttribute("engine"),
+            heading: s.firstElementChild.textContent,
+            entries: [...s.querySelectorAll(".hybrid-problem")].map(e => e.textContent),
+          })),
+        };
+      },
       // The buttons of the bar |value| on a tab, as a person sees them:
       // {labels}, plus the bar's markup when none are found (Firefox's
       // notification markup changes between versions).

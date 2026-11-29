@@ -18,6 +18,8 @@ HybridFox lets you switch the engine of the tab you're already on. Same window, 
 - **Site rules**: "always open this site in Chromium", plus an offer to switch when a page says your browser isn't supported
 - **Separate sign-ins per site**: mark a site (tab menu) so Blink/WebKit never share its cookies with Firefox
 - **Camera and microphone ask Firefox**: a Blink or WebKit page that wants them gets Firefox's saved answer for the site, or a bar on the tab asks you
+- **Compare a page across engines**: one command opens it in all three, as linked tabs; navigate or reload the one you're looking at and the others follow
+- **See what breaks where**: each tab lists its page's uncaught errors and failed requests, side by side per engine for a compared page
 - **Sandbox state shown**: the engine button says "no sandbox" while an engine runs without one, and the browser asks before the first tab that would run that way
 - **Nothing left behind**: other engines keep no history or cache on disk; visits go into Firefox's history
 
@@ -75,6 +77,7 @@ More in [docs/details.md](docs/details.md).
 - No touchpad momentum scrolling, and blur at fractional display scales, because everything runs through X11
 - Google blocks sign-in inside embedded Chromium; sign in on a Gecko tab first
 - No location, notifications or screen sharing in Blink and WebKit tabs (camera and microphone do work)
+- WebKitGTK is not Safari: comparing finds WebKit engine differences, not Safari-specific ones
 
 Full list in [docs/details.md](docs/details.md), and what each engine gets, side by side, in [its table](docs/details.md#what-each-engine-gets).
 

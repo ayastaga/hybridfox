@@ -298,6 +298,61 @@ sharing aren't asked about: a page in an engine tab is told "no" straight
 away.
 *Test:* `test_device_permissions_are_not_granted` (both engines).
 
+### Comparing engines
+
+For checking one page in every engine, with the same sign-in, in one
+window.
+
+**Compare in All Engines** (engine button menu, or the tab's menu) opens the
+tab's page in each other engine, in background tabs beside it. The tabs
+form a group, marked with a dotted edge. On a member the item reads *Stop
+Comparing*; closing members shrinks the group, and a group of one is no
+group.
+
+**The tab you are looking at leads.** When the selected member goes to a
+new address or reloads, the others do too. They are sent the address that
+was asked for, so each engine follows its own redirects. Members you aren't
+looking at never lead: a page that redirects differently per engine, or
+moves on by itself, stays in its tab, and the engines can't send each other
+back and forth.
+*Tests:* `test_compare_opens_the_page_in_every_engine`,
+`test_selected_compare_tab_leads_the_others`,
+`test_background_compare_tab_does_not_lead`,
+`test_reload_in_a_compare_tab_reloads_the_others`,
+`test_engines_redirected_apart_do_not_chase_each_other`,
+`test_closing_compare_tabs_dissolves_the_group`,
+`test_stop_comparing_unlinks_the_tabs`. Untested: the menu items, following
+a link clicked in a page, back and forward.
+
+**Page problems, by engine.** Every tab lists what went wrong on its page:
+errors nobody caught, and requests that failed or came back with an error
+status (400 and up). The engine button counts them ("Blink · 3 problems"),
+and *Page Problems…* in its menu lists them, for a compared tab with a
+section per engine. Requests Firefox's protections blocked aren't problems.
+The list empties when the tab loads another page. What a page puts in an
+error message is shown as text, never as markup.
+*Tests:* `test_page_errors_and_failed_requests_are_reported`,
+`test_clean_page_reports_no_problems` (both engine hosts),
+`test_requests_firefox_blocked_are_not_problems` (Blink),
+`test_gecko_tab_collects_page_problems`, `test_problems_clear_on_navigation`,
+`test_compare_group_shows_problems_by_engine`,
+`test_problem_text_is_never_markup`. Untested: opening the panel from the
+menu, and how it looks.
+
+Limits:
+
+- **WebKitGTK is not Safari.** Same engine family, another build on another
+  platform: it finds WebKit engine differences, not Safari's own.
+- A link clicked inside a Blink or WebKit page leads with the address the
+  page ended on, after its redirects; the engines report nothing earlier.
+- Back and forward in the leading tab reach the others as a new visit to
+  that address.
+- Scrolling, form input and anything else inside the page isn't mirrored.
+- Groups aren't kept across a restart.
+- `console.error` calls are listed for Blink and WebKit tabs, not Gecko
+  tabs. A popup's errors in WebKit are listed under the tab that opened it.
+- At most 200 problems per page are kept, 50 shown per engine.
+
 ### What each engine gets
 
 What the sections above say, side by side. "Untested" means it is built
@@ -317,6 +372,10 @@ but no test covers it for that engine.
 | Location, notifications, screen sharing | Firefox's prompt | refused | refused |
 | Crash recovery | (Firefox's) | yes | untested |
 | Sandbox | Firefox's own | needs user namespaces or the setuid helper | where bubblewrap works |
+| Compared with the others | yes | yes | yes |
+| Uncaught errors listed | yes | yes | yes |
+| `console.error` listed | no | yes | yes |
+| Failed requests listed | yes | yes | yes |
 
 Inside an engine tab, the address bar, bookmarks, search, back, forward and
 reload (including F5 and Ctrl+R) act on the engine's page. Ctrl+T, Ctrl+W,
@@ -484,6 +543,10 @@ Every run of the suite (CI on each push, Ubuntu 24.04 x86_64; and Ubuntu
   then that a sign-in reaches every tab. Steps run one after another, so it
   doesn't cover operations that overlap. `HYBRID_STRESS_SEED` and
   `HYBRID_STRESS_STEPS` choose another sequence.
+- **Comparing engines** (`tests/test_browser.py`): a page opened in every
+  engine, the selected tab leading the others through navigation and
+  reload, engines redirected apart not chasing each other, and each
+  engine's page problems collected and shown as text.
 - **Overlapping operations** (`test_overlapping_tab_operations_leave_the_browser_whole`):
   15 bursts of 3 to 5 tab operations started at once, checking after each
   that the browser is still whole (tab count, engine tab ids unique and
@@ -559,6 +622,8 @@ WebKit crash recovery, a real camera or microphone, and Fedora or Arch.
   display scaling, restart the browser.
 - Dragging a Chromium tab to another window reloads it there.
 - Passkeys and security keys don't work in Chromium tabs yet.
+- Comparing engines has limits of its own; see
+  [Comparing engines](#comparing-engines). WebKitGTK is not Safari.
 - No location, notifications or screen sharing in Blink and WebKit tabs:
   nothing asks you, so the engines refuse. (Camera and microphone do ask.)
 - An *Allow* for the camera or microphone lasts until the tab leaves the

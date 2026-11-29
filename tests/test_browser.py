@@ -584,6 +584,64 @@ def test_stop_comparing_unlinks_the_tabs(browser, site):
     assert set(views(site, "n=5")) == {"gecko"}, views(site, "n=5")
 
 
+# --------------------------------------------------------------- page problems --
+
+def has_problem(t, kind, **want):
+    return any(p["kind"] == kind and all((v in p[k]) if isinstance(v, str) else p[k] == v for k, v in want.items())
+               for p in t["problems"])
+
+
+def page_problems_listed(t):
+    return (has_problem(t, "error", text="boom-uncaught")
+            and has_problem(t, "request", url="/missing.png", status=404)
+            and has_problem(t, "request", url="/missing.json", status=404))
+
+
+def test_gecko_tab_collects_page_problems(browser, site):
+    """Gecko tabs list their page's problems too (from Firefox's console and
+    finished requests), so a compared page has a column per engine."""
+    i = browser.m.js("return HybridTest.openTab(arguments[0])", site.url("/problems"))
+    t = browser.wait_tab(i, page_problems_listed, what="the page's problems in the Gecko tab")
+    print(f"gecko problems: {t['problems']}")  # shown with pytest -rP
+    assert "problem" in browser.m.js("return HybridTest.engineButton().label")
+
+
+@pytest.mark.parametrize("engine", ["gecko", "blink"])
+def test_problems_clear_on_navigation(browser, site, engine):
+    i = browser.m.js("return HybridTest.openTab(arguments[0], arguments[1])", site.url("/problems"),
+                     None if engine == "gecko" else engine)
+    browser.wait_tab(i, page_problems_listed, what="the page's problems")
+    browser.m.js("HybridTest.navigate(arguments[0], arguments[1])", i, site.url("/red"))
+    browser.wait_tab(i, lambda t: t["url"] == site.url("/red") and not t["loading"] and not t["problems"],
+                     what="problems gone with the page")
+    assert "problem" not in browser.m.js("return HybridTest.engineButton().label")
+
+
+def test_compare_group_shows_problems_by_engine(browser, site):
+    i = browser.m.js("return HybridTest.openTab(arguments[0])", site.url("/problems"))
+    browser.wait_tab(i, lambda t: t["url"] == site.url("/problems") and not t["loading"], what="Gecko tab")
+    members = browser.m.js("return HybridTest.compare(arguments[0])", i)
+    engines = engines_built()
+    assert len(members) == len(engines)
+    for k in members:
+        browser.wait_tab(k, page_problems_listed, what=f"problems in member {k}")
+    panel = browser.m.js("return HybridTest.problemsPanel(arguments[0])", i)
+    assert [s["engine"] for s in panel["sections"]] == engines, panel
+    for s in panel["sections"]:
+        assert any("boom-uncaught" in e for e in s["entries"]), s
+        assert any("/missing.png" in e for e in s["entries"]), s
+        assert "failed request" in s["heading"], s
+
+
+def test_problem_text_is_never_markup(browser, site):
+    """An error message is the page's to choose. It is shown as text."""
+    i = browser.m.js("return HybridTest.openTab(arguments[0], 'blink')", site.url("/problems-markup"))
+    browser.wait_tab(i, lambda t: has_problem(t, "error", text="<img src=x"), what="the error")
+    panel = browser.m.js("return HybridTest.problemsPanel(arguments[0])", i)
+    assert panel["markup"] == 0, panel
+    assert any("<img src=x onerror=alert(1)>" in e for e in panel["sections"][0]["entries"]), panel
+
+
 # ---------------------------------------------------- missing-sandbox bar --
 
 def start_browser(request, tmp_path, site, env):
