@@ -1268,12 +1268,13 @@
     waitingForSandbox.set(tab, entry);
     const box = gBrowser.getNotificationBox(tab.linkedBrowser);
     try {
-      await box.appendNotification(
+      const bar = await box.appendNotification(
         value,
         {
           label: NO_SANDBOX_ASK[engine],
           priority: box.PRIORITY_WARNING_HIGH,
           eventCallback: why => {
+            debug("missing-sandbox bar", engine, why);
             if ((why === "removed" || why === "dismissed") && waitingForSandbox.get(tab) === entry) {
               waitingForSandbox.delete(tab);
             }
@@ -1281,6 +1282,10 @@
         },
         [{ label: "Open Anyway", accessKey: "O", callback: () => openAnyway(engine) }]
       );
+      // Firefox removes bars when the tab's address next changes. A site
+      // rule asks right after cancelling the tab's load, and that cancel
+      // can count as a change: keep the bar through one.
+      if (bar) bar.persistence = Math.max(bar.persistence || 0, 1);
     } catch (e) {
       log("could not ask about the missing sandbox", e);
       if (waitingForSandbox.get(tab) === entry) waitingForSandbox.delete(tab);
