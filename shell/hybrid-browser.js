@@ -941,6 +941,7 @@
           try {
             request.cancel(Cr.NS_BINDING_ABORTED);
           } catch (e) {}
+          debug("site rule sends", spec, "to", engine);
           window.setTimeout(() => switchEngine(tab, engine, spec), 0);
           return;
         }
@@ -1256,7 +1257,7 @@
     return false;
   }
 
-  async function askNoSandbox(tab, engine, url) {
+  async function askNoSandbox(tab, engine, url, reshown = 0) {
     const waiting = waitingForSandbox.get(tab);
     if (waiting?.engine === engine) {
       waiting.url = url; // asked again, maybe for another address
@@ -1264,28 +1265,34 @@
     }
     if (waiting) dropSandboxBar(tab);
     const value = `hybrid-no-sandbox-${engine}`;
-    const entry = { engine, url, value };
+    const entry = { engine, url, value, dismissed: false };
     waitingForSandbox.set(tab, entry);
+    log("asking before opening a", LABEL[engine], "tab without its sandbox");
     const box = gBrowser.getNotificationBox(tab.linkedBrowser);
     try {
-      const bar = await box.appendNotification(
+      await box.appendNotification(
         value,
         {
           label: NO_SANDBOX_ASK[engine],
           priority: box.PRIORITY_WARNING_HIGH,
           eventCallback: why => {
-            debug("missing-sandbox bar", engine, why);
-            if ((why === "removed" || why === "dismissed") && waitingForSandbox.get(tab) === entry) {
-              waitingForSandbox.delete(tab);
+            log("missing-sandbox bar:", why);
+            if (why === "dismissed") entry.dismissed = true;
+            if (why !== "removed" || waitingForSandbox.get(tab) !== entry) return;
+            waitingForSandbox.delete(tab);
+            // Closed by the user: the tab stays where it is. Otherwise
+            // Firefox took the bar down because the tab's address changed
+            // (a site rule asks right after cancelling the tab's load, and
+            // a new tab's blank page may still be arriving): the question
+            // is still open, so put it back. Twice at most, in case the tab
+            // really is going somewhere else.
+            if (!entry.dismissed && reshown < 2 && !tab.closing && tab.linkedBrowser && !tab._hybrid) {
+              window.setTimeout(() => askNoSandbox(tab, engine, entry.url, reshown + 1), 0);
             }
           },
         },
         [{ label: "Open Anyway", accessKey: "O", callback: () => openAnyway(engine) }]
       );
-      // Firefox removes bars when the tab's address next changes. A site
-      // rule asks right after cancelling the tab's load, and that cancel
-      // can count as a change: keep the bar through one.
-      if (bar) bar.persistence = Math.max(bar.persistence || 0, 1);
     } catch (e) {
       log("could not ask about the missing sandbox", e);
       if (waitingForSandbox.get(tab) === entry) waitingForSandbox.delete(tab);
