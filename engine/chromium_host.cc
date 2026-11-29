@@ -958,8 +958,6 @@ class HostClient : public CefClient,
   // are in. Waiting for the request to complete isn't enough: a fetch()
   // whose answer the page never reads stays open until its Response is
   // garbage-collected, which may be never while the page is shown.
-  // (EmitProblem keeps one entry per address, so OnResourceLoadComplete
-  // reporting it again does no harm.)
   bool OnResourceResponse(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>,
                           CefRefPtr<CefRequest> request,
                           CefRefPtr<CefResponse> response) override {
@@ -973,8 +971,8 @@ class HostClient : public CefClient,
     return false;
   }
 
-  // IO thread. A request that failed, or was answered with an error status.
-  // Cancelled ones aren't problems: that is the user stopping a load, or a
+  // IO thread. A request that failed without an answer (no connection, no
+  // such host). Cancelled ones aren't problems: that is the user stopping a load, or a
   // request Firefox's protections blocked (counted as "blocked" already).
   void OnResourceLoadComplete(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>,
                               CefRefPtr<CefRequest> request,
@@ -983,16 +981,12 @@ class HostClient : public CefClient,
     if (!browser || !request) return;
     const int http = response ? response->GetStatus() : 0;
     const int error = response ? static_cast<int>(response->GetError()) : 0;
-    std::string text;
-    if (http >= 400) {
-      // Checked before "cancelled": a fetch() whose error response the page
-      // never reads ends as cancelled, with the status already in.
-      text = "HTTP " + std::to_string(http);
-    } else if (status == UR_FAILED && error != ERR_ABORTED && error != ERR_BLOCKED_BY_CLIENT) {
-      text = "network error " + std::to_string(error);
-    } else {
-      return;
-    }
+    // Answered requests were reported by OnResourceResponse, error status
+    // or not. Reporting them here too would be late: an unread fetch() only
+    // completes (as cancelled) when its page is left, and would then be
+    // listed under the next page.
+    if (http > 0 || status != UR_FAILED || error == ERR_ABORTED || error == ERR_BLOCKED_BY_CLIENT) return;
+    std::string text = "network error " + std::to_string(error);
     CefPostTask(TID_UI, base::BindOnce(&EmitProblem, browser->GetIdentifier(),
                                        std::string("request"), text, std::string(),
                                        0, request->GetURL().ToString(), http));
