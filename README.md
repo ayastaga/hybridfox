@@ -71,6 +71,7 @@ More in [docs/details.md](docs/details.md).
 - WebKit tabs get Safe Browsing but not tracker or extension filtering yet
 - No touchpad momentum scrolling, and blur at fractional display scales, because everything runs through X11
 - Google blocks sign-in inside embedded Chromium; sign in on a Gecko tab first
+- No camera, microphone, location or notifications in Blink and WebKit tabs: nothing asks you, so the engines refuse; use a Gecko tab for video calls
 
 Full list in [docs/details.md](docs/details.md).
 

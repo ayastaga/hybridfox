@@ -4,6 +4,7 @@ Each test starts a fresh host attached to a stand-in Firefox window (see
 hostlib.Parent) and checks results through the test site's request log or
 pixels read back from the X server, not screenshots.
 """
+import json
 import math
 import time
 
@@ -165,6 +166,22 @@ def test_dialog_round_trip(engine, start_host, site):
     assert dialog["type"] == "confirm" and dialog["message"] == "Proceed with test?"
     h.send(cmd="dialog-reply", req=dialog["req"], ok=True, text="")
     assert site.report("confirm") == "true"
+
+
+def test_device_permissions_are_not_granted(engine, start_host, site):
+    """Neither host answers an engine's permission requests, and Firefox's
+    permission prompt isn't wired to engine tabs, so nobody is asked: a page
+    in an engine tab must not get the camera, microphone, location or
+    notifications. Chromium gets fake devices, so its camera and microphone
+    requests reach the permission check instead of failing for want of a
+    device (the flag adds devices; it doesn't answer the prompt)."""
+    h = start_host(engine, {"HYBRID_CHROMIUM_FLAGS": "--disable-gpu --use-fake-device-for-media-stream"})
+    h.create(1, site.url("/permissions"))
+    got = json.loads(site.report("permissions", timeout=30))
+    print(f"{engine} permission outcomes: {got}")  # shown with pytest -rP
+    assert set(got) == {"camera", "microphone", "geolocation", "notifications"}, got
+    # refused, no such API in this engine, or never answered: all "no".
+    assert set(got.values()) <= {"refused", "unavailable", "pending"}, got
 
 
 def test_private_end_discards_private_profile(engine, start_host, site):

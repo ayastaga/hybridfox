@@ -20,6 +20,8 @@ Fixture pages used by the tests:
   /popup            a full-page "Sign in with popup" button
   /popup-login      the popup: signs in, tells window.opener, closes itself
   /confirm          calls confirm() on load and reports the answer to /_log
+  /permissions      asks for camera, microphone, location and notifications
+                    on load and reports each outcome to /_log
   /red              a red 100x100 square on white (for zoom tests)
   /third-party?via=HOST   loads an image from HOST (another origin)
   /ads-test         an ad script and a DoubleClick image (uBlock Origin)
@@ -178,6 +180,42 @@ setTimeout(() => {
   document.title = 'confirm ' + r;
   fetch('/_report?confirm=' + r);
 }, 200);
+</script>""")
+        if u.path == "/permissions":
+            # Asks for each device permission on load and reports what came
+            # of it: granted, refused, unavailable (the engine has no such
+            # API here), pending (no answer within 4 s), or error-N for a
+            # location error other than "permission denied".
+            return self.send("""<!doctype html><title>Permissions test</title>
+<body style="font:22px sans-serif;margin:30px"><p id=r>asking</p>
+<script>
+const out = {};
+const settle = (name, p) => Promise.race([
+  p.catch(() => 'refused'),
+  new Promise(r => setTimeout(() => r('pending'), 4000)),
+]).then(v => { out[name] = v; });
+const media = want => (navigator.mediaDevices && navigator.mediaDevices.getUserMedia)
+  ? navigator.mediaDevices.getUserMedia(want).then(s => { s.getTracks().forEach(t => t.stop()); return 'granted'; })
+  : Promise.resolve('unavailable');
+// Error code 1 is "permission denied". Any other error (reported as
+// error-2, error-3) means the page was let through and only the position
+// itself failed, so it doesn't count as refused.
+const geo = () => navigator.geolocation
+  ? new Promise(r => navigator.geolocation.getCurrentPosition(
+      () => r('granted'), e => r(e.code === 1 ? 'refused' : 'error-' + e.code)))
+  : Promise.resolve('unavailable');
+const notify = () => window.Notification
+  ? Promise.resolve(Notification.requestPermission()).then(v => v === 'granted' ? 'granted' : 'refused')
+  : Promise.resolve('unavailable');
+Promise.all([
+  settle('camera', media({video: true})),
+  settle('microphone', media({audio: true})),
+  settle('geolocation', geo()),
+  settle('notifications', notify()),
+]).then(() => {
+  document.getElementById('r').textContent = JSON.stringify(out);
+  fetch('/_report?permissions=' + encodeURIComponent(JSON.stringify(out)));
+});
 </script>""")
         if u.path == "/red":
             return self.send("""<!doctype html><title>Red square</title>
