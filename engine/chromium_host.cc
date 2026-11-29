@@ -891,6 +891,7 @@ class HostClient : public CefClient,
                    public CefKeyboardHandler,
                    public CefJSDialogHandler,
                    public CefRequestHandler,
+                   public CefPermissionHandler,
                    public CefResourceRequestHandler {
  public:
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
@@ -968,6 +969,18 @@ class HostClient : public CefClient,
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
   CefRefPtr<CefKeyboardHandler> GetKeyboardHandler() override { return this; }
+  CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return this; }
+
+  // Permissions. Nothing shows a prompt for engine tabs yet, so answer "no"
+  // at once. Left to CEF, a location or notification request is ignored and
+  // the page waits for an answer that never comes. (Camera and microphone
+  // requests are refused by CEF's default, OnRequestMediaAccessPermission.)
+  bool OnShowPermissionPrompt(CefRefPtr<CefBrowser>, uint64_t, const CefString&,
+                              uint32_t,
+                              CefRefPtr<CefPermissionPromptCallback> callback) override {
+    callback->Continue(CEF_PERMISSION_RESULT_DENY);
+    return true;
+  }
 
   // Display
   void OnTitleChange(CefRefPtr<CefBrowser> b, const CefString& title) override {
