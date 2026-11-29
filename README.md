@@ -17,6 +17,7 @@ HybridFox lets you switch the engine of the tab you're already on. Same window, 
 - **Private windows work**: other engines get an in-memory profile that's thrown away with the private session
 - **Site rules**: "always open this site in Chromium", plus an offer to switch when a page says your browser isn't supported
 - **Separate sign-ins per site**: mark a site (tab menu) so Blink/WebKit never share its cookies with Firefox
+- **Camera and microphone ask Firefox**: a Blink or WebKit page that wants them gets Firefox's saved answer for the site, or a bar on the tab asks you
 - **Sandbox state shown**: the engine button says "no sandbox" while an engine runs without one
 - **Nothing left behind**: other engines keep no history or cache on disk; visits go into Firefox's history
 
@@ -38,9 +39,9 @@ Build and run:
 ```bash
 git clone https://github.com/ayastaga/hybridfox
 cd hybridfox
-chmod +x setup.sh hybrid make-deb.sh
+chmod +x setup.sh hybridfox make-deb.sh
 ./setup.sh    # downloads Firefox and CEF, builds the engine hosts (~10 min, ~4 GB)
-./hybrid
+./hybridfox
 ```
 
 Fedora and Arch package names, the `.deb` build, and the Chromium sandbox setup are in [docs/details.md](docs/details.md).
@@ -71,7 +72,7 @@ More in [docs/details.md](docs/details.md).
 - WebKit tabs get Safe Browsing but not tracker or extension filtering yet
 - No touchpad momentum scrolling, and blur at fractional display scales, because everything runs through X11
 - Google blocks sign-in inside embedded Chromium; sign in on a Gecko tab first
-- No camera, microphone, location or notifications in Blink and WebKit tabs: nothing asks you, so the engines refuse; use a Gecko tab for video calls
+- No location, notifications or screen sharing in Blink and WebKit tabs (camera and microphone do work)
 
 Full list in [docs/details.md](docs/details.md).
 

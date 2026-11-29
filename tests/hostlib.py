@@ -113,6 +113,9 @@ class Host:
         # classify requests: return a reply dict, or None to leave it
         # unanswered. Default: allow everything.
         self.on_classify = lambda ev: {}
+        # Camera/microphone requests, which Firefox answers in the browser:
+        # return True (allow), False (refuse) or None (leave unanswered).
+        self.on_permission = lambda ev: False
         full_env = {
             **os.environ,
             "HYBRID_NO_SANDBOX": "1",
@@ -142,6 +145,10 @@ class Host:
                 reply = self.on_classify(ev)
                 if reply is not None:
                     self.send(cmd="classified", req=ev["req"], **reply)
+            if ev.get("event") == "permission":
+                allow = self.on_permission(ev)
+                if allow is not None:
+                    self.send(cmd="permission-reply", req=ev["req"], allow=bool(allow))
             with self.cond:
                 self.events.append(ev)
                 self.cond.notify_all()

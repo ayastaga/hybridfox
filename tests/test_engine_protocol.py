@@ -117,6 +117,27 @@ def test_sign_in_and_out_are_reported(engine, start_host, site):
     assert ev["jar"] == "normal"
 
 
+def test_webkit_reports_cookie_changes_without_the_poll(start_host, site):
+    """WebKit says when its cookies change, so the host doesn't wait for
+    its once-a-second poll. With that poll a minute apart, a sign-in and a
+    sign-out can only arrive this quickly through WebKit's signal."""
+    import os
+    from hostlib import HOSTS
+    if not os.access(HOSTS["webkit"], os.X_OK):
+        pytest.skip("webkit host isn't built")
+    h = start_host("webkit", {"HYBRID_COOKIE_POLL_MS": "60000"})
+    h.send(cmd="cookies-replace", jar="normal", cookies=[])
+    h.wait_event("cookies-ready", jar="normal")
+    h.create(1, site.url("/"))
+    h.mark()
+    h.send(cmd="navigate", id=1, url=site.url("/login?u=bob"))
+    ev = h.wait(lambda e: e["event"] == "cookie-set" and e["name"] == "session", 5, "cookie-set")
+    assert ev["value"] == "bob"
+    h.mark()
+    h.send(cmd="navigate", id=1, url=site.url("/logout"))
+    h.wait(lambda e: e["event"] == "cookie-del" and e["name"] == "session", 5, "cookie-del")
+
+
 def test_samesite_only_change_is_applied(engine, start_host):
     h = start_host(engine)
     h.send(cmd="cookies-replace", jar="normal", cookies=[ALICE])
@@ -168,14 +189,19 @@ def test_dialog_round_trip(engine, start_host, site):
     assert site.report("confirm") == "true"
 
 
+# Made-up cameras and microphones, so a request reaches the permission
+# question instead of failing for want of a device. (Chromium's flag adds
+# devices; it doesn't answer the question.)
+FAKE_DEVICES = {"HYBRID_CHROMIUM_FLAGS": "--disable-gpu --use-fake-device-for-media-stream",
+                "HYBRID_WEBKIT_MOCK_CAPTURE": "1"}
+
+
 def test_device_permissions_are_not_granted(engine, start_host, site):
-    """Firefox's permission prompt isn't wired to engine tabs, so nobody is
-    asked: a page in an engine tab must not get the camera, microphone,
-    location or notifications, and must be told so rather than left
-    waiting. Chromium gets fake devices, so its camera and microphone
-    requests reach the permission check instead of failing for want of a
-    device (the flag adds devices; it doesn't answer the prompt)."""
-    h = start_host(engine, {"HYBRID_CHROMIUM_FLAGS": "--disable-gpu --use-fake-device-for-media-stream"})
+    """Unless Firefox says yes, a page in an engine tab gets nothing, and is
+    told so rather than left waiting. Camera and microphone requests are
+    passed to Firefox (here the test, which refuses: Host.on_permission);
+    location and notifications aren't asked about at all."""
+    h = start_host(engine, FAKE_DEVICES)
     h.create(1, site.url("/permissions"))
     got = json.loads(site.report("permissions", timeout=30))
     print(f"{engine} permission outcomes: {got}")  # shown with pytest -rP
@@ -184,6 +210,33 @@ def test_device_permissions_are_not_granted(engine, start_host, site):
     # location and notification requests unanswered until the host refused
     # them itself (OnShowPermissionPrompt).
     assert set(got.values()) <= {"refused", "unavailable"}, got
+
+
+def test_camera_and_microphone_ask_firefox(engine, start_host, site):
+    """The host passes a camera/microphone request on, saying who asks and
+    for what; the page gets the devices only once the answer is yes, and
+    the host then reports that they are in use."""
+    h = start_host(engine, FAKE_DEVICES)
+    h.on_permission = lambda ev: None  # answered by hand below
+    h.create(1, site.url("/media?want=both"), wait_loaded=False)
+    ask = h.wait_event("permission", id=1)
+    assert sorted(ask["kinds"]) == ["camera", "microphone"], ask
+    assert ask["origin"].startswith(site.base), ask
+    time.sleep(1)
+    assert not [e for e in site.log() if e["path"] == "/_report"], "the page got an answer before Firefox gave one"
+    h.send(cmd="permission-reply", req=ask["req"], allow=True)
+    assert site.report("media") == "granted"
+    h.wait(lambda e: e.get("event") == "media" and e.get("id") == 1 and e["camera"] and e["microphone"],
+           what="camera and microphone reported in use")
+
+
+def test_refused_camera_request_reaches_the_page(engine, start_host, site):
+    h = start_host(engine, FAKE_DEVICES)  # Host.on_permission refuses by default
+    h.create(1, site.url("/media?want=camera"), wait_loaded=False)
+    ask = h.wait_event("permission", id=1)
+    assert ask["kinds"] == ["camera"], ask
+    assert site.report("media").startswith("refused:")
+    assert not [e for e in h.events if e.get("event") == "media" and (e["camera"] or e["microphone"])]
 
 
 def test_private_end_discards_private_profile(engine, start_host, site):

@@ -698,6 +698,19 @@ void PollPointer() {
 std::map<int, std::pair<int, CefRefPtr<CefJSDialogCallback>>> g_dialogs;
 int g_next_dialog = 1;
 
+// ------------------------------------------------- camera and microphone --
+// A page asked for the camera or microphone. Firefox decides (its saved
+// permissions for the site, or by asking) and answers with a
+// permission-reply command.
+
+struct MediaRequest {
+  int tab;
+  uint32_t wanted;  // what the page asked for; it gets all of it or nothing
+  CefRefPtr<CefMediaAccessCallback> callback;
+};
+std::map<int, MediaRequest> g_media_requests;
+int g_next_media_request = 1;
+
 // -------------------------------------------------------- privacy checks --
 // Every request a Chromium page makes is checked by Firefox: page loads
 // against Safe Browsing (phishing, malware), third-party subresources against
@@ -971,10 +984,35 @@ class HostClient : public CefClient,
   CefRefPtr<CefKeyboardHandler> GetKeyboardHandler() override { return this; }
   CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return this; }
 
-  // Permissions. Nothing shows a prompt for engine tabs yet, so answer "no"
-  // at once. Left to CEF, a location or notification request is ignored and
-  // the page waits for an answer that never comes. (Camera and microphone
-  // requests are refused by CEF's default, OnRequestMediaAccessPermission.)
+  // Camera and microphone: ask Firefox (see g_media_requests). Screen
+  // capture has nothing to choose a screen with here, and a browser that
+  // isn't a tab has nobody to ask: returning false leaves those to CEF,
+  // which refuses them.
+  bool OnRequestMediaAccessPermission(
+      CefRefPtr<CefBrowser> b, CefRefPtr<CefFrame>, const CefString& origin,
+      uint32_t requested, CefRefPtr<CefMediaAccessCallback> callback) override {
+    const uint32_t devices = CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE |
+                             CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE;
+    int tab = TabIdFor(b);
+    if (tab < 0 || !(requested & devices) || (requested & ~devices)) return false;
+    int req = g_next_media_request++;
+    g_media_requests[req] = {tab, requested, callback};
+    auto d = Event("permission", tab);
+    d->SetInt("req", req);
+    d->SetString("origin", origin);
+    auto kinds = CefListValue::Create();
+    if (requested & CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE)
+      kinds->SetString(kinds->GetSize(), "camera");
+    if (requested & CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE)
+      kinds->SetString(kinds->GetSize(), "microphone");
+    d->SetList("kinds", kinds);
+    Emit(d);
+    return true;
+  }
+
+  // Other permissions (location, notifications, ...). Nothing shows a
+  // prompt for those yet, so answer "no" at once. Left to CEF, the request
+  // is ignored and the page waits for an answer that never comes.
   bool OnShowPermissionPrompt(CefRefPtr<CefBrowser>, uint64_t, const CefString&,
                               uint32_t,
                               CefRefPtr<CefPermissionPromptCallback> callback) override {
@@ -983,6 +1021,15 @@ class HostClient : public CefClient,
   }
 
   // Display
+  // Whether the page is using the camera or microphone right now, for the
+  // shell's indicator.
+  void OnMediaAccessChange(CefRefPtr<CefBrowser> b, bool has_video_access,
+                           bool has_audio_access) override {
+    auto d = Event("media", TabIdFor(b));
+    d->SetBool("camera", has_video_access);
+    d->SetBool("microphone", has_audio_access);
+    Emit(d);
+  }
   void OnTitleChange(CefRefPtr<CefBrowser> b, const CefString& title) override {
     auto d = Event("title", TabIdFor(b));
     d->SetString("title", title);
@@ -1077,6 +1124,11 @@ class HostClient : public CefClient,
       g_tabs.erase(it);
     }
     if (g_focused_tab == id) g_focused_tab = -1;
+    // Requests the tab was still waiting on: dropped unanswered.
+    for (auto mit = g_media_requests.begin(); mit != g_media_requests.end();) {
+      if (mit->second.tab == id) mit = g_media_requests.erase(mit);
+      else ++mit;
+    }
     Emit(Event("closed", id));
     MaybeFinishQuit();
   }
@@ -1384,6 +1436,16 @@ void HandleLine(const std::string& line) {
       CefRefPtr<CefJSDialogCallback> cb = dit->second.second;
       g_dialogs.erase(dit);
       cb->Continue(c->GetBool("ok"), c->GetString("text"));
+    }
+    return;
+  }
+  if (cmd == "permission-reply") {
+    auto mit = g_media_requests.find(c->GetInt("req"));
+    if (mit != g_media_requests.end()) {
+      MediaRequest r = mit->second;
+      g_media_requests.erase(mit);
+      if (c->HasKey("allow") && c->GetBool("allow")) r.callback->Continue(r.wanted);
+      else r.callback->Cancel();
     }
     return;
   }

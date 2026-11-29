@@ -260,6 +260,17 @@ static WebKitCookieManager *jar_cookies(Jar *jar) {
   return webkit_website_data_manager_get_cookie_manager(webkit_web_context_get_website_data_manager(jar->context));
 }
 
+static void jar_poll(Jar *jar);
+
+/* WebKit says when a jar's cookies change, so a cookie a page sets reaches
+ * Firefox straight away instead of at the next poll_tick (which stays, as a
+ * safety net). Writes that came from Firefox arrive here too; the poll
+ * recognises those (recently_from_firefox) and doesn't send them back. */
+static void on_cookies_changed(WebKitCookieManager *m, gpointer user) {
+  Jar *jar = user;
+  if (jar->sync_on) jar_poll(jar);
+}
+
 static Jar *get_jar(const char *name) {
   Jar *jar = g_hash_table_lookup(jars, name);
   if (jar) return jar;
@@ -268,6 +279,7 @@ static Jar *get_jar(const char *name) {
   /* Ephemeral: cookies, storage, cache and history stay in memory. */
   jar->context = webkit_web_context_new_ephemeral();
   webkit_cookie_manager_set_accept_policy(jar_cookies(jar), WEBKIT_COOKIE_POLICY_ACCEPT_NO_THIRD_PARTY);
+  g_signal_connect(jar_cookies(jar), "changed", G_CALLBACK(on_cookies_changed), jar);
   jar->snapshot = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)soup_cookie_free);
   jar->recent_firefox = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
   jar->flush_reqs = g_array_new(FALSE, FALSE, sizeof(int));
@@ -645,6 +657,28 @@ static gboolean check_timeout(gpointer req) {
 static GHashTable *dialogs; /* req -> WebKitScriptDialog* */
 static int next_dialog = 1;
 
+/* ------------------------------------------------ camera and microphone -- */
+/* A page asked for the camera or microphone. Firefox decides (its saved
+ * permissions for the site, or by asking) and answers with a
+ * permission-reply command. */
+
+typedef struct {
+  int tab;
+  WebKitPermissionRequest *request;
+} MediaRequest;
+static GHashTable *media_requests; /* req -> MediaRequest* */
+static int next_media_request = 1;
+
+static void media_request_free(gpointer p) {
+  MediaRequest *r = p;
+  g_object_unref(r->request); /* unanswered, WebKit takes it as "deny" */
+  g_free(r);
+}
+
+static gboolean media_request_of_tab(gpointer key, gpointer value, gpointer tab_id) {
+  return ((MediaRequest *)value)->tab == GPOINTER_TO_INT(tab_id);
+}
+
 /* ----------------------------------------------------------- tab events -- */
 
 static Tab *tab_for_view(WebKitWebView *v) { return g_object_get_data(G_OBJECT(v), "hybrid-tab"); }
@@ -742,6 +776,45 @@ static gboolean on_script_dialog(WebKitWebView *v, WebKitScriptDialog *dialog, g
   return TRUE;
 }
 
+static gboolean on_permission_request(WebKitWebView *v, WebKitPermissionRequest *request, gpointer u) {
+  Tab *t = tab_for_view(v);
+  /* Everything else (location, notifications, the list of devices, screen
+   * capture) is left unhandled, which WebKit takes as "deny". */
+  if (!t || !WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(request)) return FALSE;
+  WebKitUserMediaPermissionRequest *m = WEBKIT_USER_MEDIA_PERMISSION_REQUEST(request);
+  gboolean audio = webkit_user_media_permission_is_for_audio_device(m);
+  gboolean video = webkit_user_media_permission_is_for_video_device(m);
+  if (webkit_user_media_permission_is_for_display_device(m) || (!audio && !video)) return FALSE;
+  int req = next_media_request++;
+  MediaRequest *r = g_new0(MediaRequest, 1);
+  r->tab = t->id;
+  r->request = g_object_ref(request);
+  g_hash_table_insert(media_requests, GINT_TO_POINTER(req), r);
+  JsonBuilder *b = event("permission", t->id);
+  add_int(b, "req", req);
+  /* WebKit doesn't say which frame asked: the page answers for its frames. */
+  add_str(b, "origin", webkit_web_view_get_uri(v));
+  json_builder_set_member_name(b, "kinds");
+  json_builder_begin_array(b);
+  if (video) json_builder_add_string_value(b, "camera");
+  if (audio) json_builder_add_string_value(b, "microphone");
+  json_builder_end_array(b);
+  emit(b);
+  return TRUE;
+}
+
+/* Whether the page is using the camera or microphone right now, for the
+ * shell's indicator. */
+static void on_capture_state(GObject *o, GParamSpec *p, gpointer u) {
+  WebKitWebView *v = WEBKIT_WEB_VIEW(o);
+  Tab *t = tab_for_view(v);
+  if (!t) return;
+  JsonBuilder *b = event("media", t->id);
+  add_bool(b, "camera", webkit_web_view_get_camera_capture_state(v) == WEBKIT_MEDIA_CAPTURE_STATE_ACTIVE);
+  add_bool(b, "microphone", webkit_web_view_get_microphone_capture_state(v) == WEBKIT_MEDIA_CAPTURE_STATE_ACTIVE);
+  emit(b);
+}
+
 static gboolean on_key(GtkWidget *w, GdkEventKey *e, gpointer u) {
   Tab *t = tab_for_view(WEBKIT_WEB_VIEW(w));
   if (!t) return FALSE;
@@ -773,6 +846,7 @@ static gboolean on_key(GtkWidget *w, GdkEventKey *e, gpointer u) {
 static void destroy_tab(Tab *t, gboolean notify) {
   if (focused_tab == t->id) focused_tab = -1;
   int id = t->id;
+  g_hash_table_foreach_remove(media_requests, media_request_of_tab, GINT_TO_POINTER(id));
   if (t->plug) gtk_widget_destroy(t->plug);
   if (t->container) {
     XDestroyWindow(dpy, t->container);
@@ -797,11 +871,19 @@ static void wire_view(Tab *t) {
   WebKitSettings *s = webkit_web_view_get_settings(t->view);
   webkit_settings_set_enable_smooth_scrolling(s, TRUE);
   webkit_settings_set_javascript_can_open_windows_automatically(s, FALSE);
+  /* Camera and microphone for pages (getUserMedia); each use is asked of
+   * Firefox, see on_permission_request. */
+  webkit_settings_set_enable_media_stream(s, TRUE);
+  /* For tests: made-up devices, since a test machine has no camera. */
+  if (getenv("HYBRID_WEBKIT_MOCK_CAPTURE")) webkit_settings_set_enable_mock_capture_devices(s, TRUE);
   g_signal_connect(t->view, "notify::title", G_CALLBACK(on_title), NULL);
   g_signal_connect(t->view, "notify::uri", G_CALLBACK(on_uri), NULL);
   g_signal_connect(t->view, "load-changed", G_CALLBACK(on_load_changed), NULL);
   g_signal_connect(t->view, "decide-policy", G_CALLBACK(on_decide_policy), NULL);
   g_signal_connect(t->view, "script-dialog", G_CALLBACK(on_script_dialog), NULL);
+  g_signal_connect(t->view, "permission-request", G_CALLBACK(on_permission_request), NULL);
+  g_signal_connect(t->view, "notify::camera-capture-state", G_CALLBACK(on_capture_state), NULL);
+  g_signal_connect(t->view, "notify::microphone-capture-state", G_CALLBACK(on_capture_state), NULL);
   g_signal_connect(t->view, "key-press-event", G_CALLBACK(on_key), NULL);
   g_signal_connect(t->view, "close", G_CALLBACK(on_close), NULL);
   g_signal_connect(t->view, "create", G_CALLBACK(on_create), NULL);
@@ -1021,6 +1103,14 @@ static void handle_line(const char *line) {
       webkit_script_dialog_close(d);
       webkit_script_dialog_unref(d);
     }
+  } else if (!strcmp(cmd, "permission-reply")) {
+    int req = json_object_get_int_member(c, "req");
+    MediaRequest *r = g_hash_table_lookup(media_requests, GINT_TO_POINTER(req));
+    if (r) {
+      if (json_object_get_boolean_member_with_default(c, "allow", FALSE)) webkit_permission_request_allow(r->request);
+      else webkit_permission_request_deny(r->request);
+      g_hash_table_remove(media_requests, GINT_TO_POINTER(req));
+    }
   } else if (!strcmp(cmd, "create")) {
     if (cookie_ops_inflight() > 0) {
       /* Let pending cookie writes land so the first request carries them. */
@@ -1131,13 +1221,17 @@ int main(int argc, char **argv) {
   retired_jars = g_ptr_array_new();
   checks = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
   dialogs = g_hash_table_new(g_direct_hash, g_direct_equal);
+  media_requests = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, media_request_free);
   inbuf = g_string_new(NULL);
 
   GIOChannel *in = g_io_channel_unix_new(0);
   g_io_channel_set_encoding(in, NULL, NULL);
   g_io_channel_set_flags(in, G_IO_FLAG_NONBLOCK, NULL);
   g_io_add_watch(in, G_IO_IN | G_IO_HUP | G_IO_ERR, on_stdin, NULL);
-  g_timeout_add(1000, poll_tick, NULL);
+  /* The safety-net poll. HYBRID_COOKIE_POLL_MS is for tests: a long
+   * interval shows that changes arrive through the "changed" signal. */
+  const char *poll_ms = getenv("HYBRID_COOKIE_POLL_MS");
+  g_timeout_add(poll_ms ? MAX(50, atoi(poll_ms)) : 1000, poll_tick, NULL);
   g_timeout_add(30, poll_pointer, NULL);
   /* Tell the shell whether WebKit's sandbox is on. Asked of a context made
    * the way get_jar() makes them, so it is what tabs will get. */

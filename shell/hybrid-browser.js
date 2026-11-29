@@ -66,6 +66,8 @@
         break;
       case "url":
         if (!h) break;
+        // Answers given for one site don't carry over to the next.
+        if (originOf(ev.url) !== originOf(h.url)) forgetPermissions(tab);
         h.url = ev.url;
         persist(tab);
         mirrorIdentity(tab);
@@ -131,6 +133,15 @@
       case "dialog":
         showDialog(tab, ev);
         break;
+      case "permission":
+        askPermission(tab, ev);
+        break;
+      case "media":
+        if (!h) break;
+        h.media = { camera: !!ev.camera, microphone: !!ev.microphone };
+        markSharing(tab);
+        if (tab.selected) updateChrome();
+        break;
       case "shortcut":
         handleShortcut(ev.key);
         break;
@@ -156,6 +167,11 @@
       log(`reopening ${LABEL[engine]} tab`, h.id, "at", h.url);
       h.loading = true;
       h.dialogs = 0;
+      // The old process's requests died with it, and the new one numbers
+      // its own from 1 again: an old bar must not answer a new request.
+      forgetPermissions(tab);
+      h.media = null;
+      markSharing(tab);
       h.visible = tab.selected && !overlayOpen;
       h.rect = contentRect();
       send(engine, { cmd: "create", id: h.id, win: winId, jar: h.jar, url: h.url, visible: h.visible, ...h.rect });
@@ -265,6 +281,10 @@
       engine, id, url, title, visible,
       loading: true, canGoBack: false, canGoForward: false,
       dialogs: 0, zoom: 1, blocked: 0, blockedLog: [], loads: 0,
+      // Camera and microphone: what the page is using now ({camera,
+      // microphone}), what was allowed for this visit (origin -> Set of
+      // kinds) and the bars still waiting for an answer (value -> entry).
+      media: null, allowed: new Map(), permissionBars: new Map(),
     };
   }
 
@@ -278,7 +298,7 @@
   }
 
   function unmarkTab(tab) {
-    for (const a of ["hybrid-engine", "hybrid-dead", "busy", "tooltiptext"]) tab.removeAttribute(a);
+    for (const a of ["hybrid-engine", "hybrid-dead", "busy", "tooltiptext", "sharing"]) tab.removeAttribute(a);
   }
 
   function engineLabel(h) {
@@ -287,6 +307,8 @@
     if (h.zoom !== 1) label += ` ${Math.round(h.zoom * 100)}%`;
     if (isSeparateJar(h.jar)) label += " · separate";
     if (h.blocked) label += ` · ${h.blocked} blocked`;
+    const using = [h.media?.camera && "camera", h.media?.microphone && "mic"].filter(Boolean);
+    if (using.length) label += ` · ${using.join(" + ")} on`;
     if (HybridHost.sandboxOf(h.engine) === false) label += " · no sandbox";
     return label;
   }
@@ -597,6 +619,7 @@
     h.switching = true;
     if (h.jar === JAR) await HybridHost.flushCookies(h.engine, JAR);
     if (tab._hybrid !== h) return null;
+    forgetPermissions(tab);
     send(h.engine, { cmd: "close", id: h.id });
     tabsById.delete(h.id);
     HybridHost.releaseTab(h.id);
@@ -962,6 +985,132 @@
     reply(ok, text);
   }
 
+  // ------------------------------------------------ camera and microphone --
+  // A page in an engine tab asked for the camera or microphone, and the
+  // engine passed the question on. Firefox answers: from its saved
+  // permissions for the site when there are any (the ones its own prompt
+  // and Settings > Privacy & Security > Permissions keep), otherwise by
+  // asking in a bar on the tab. "Allow" holds for that site until the tab
+  // leaves it, changes engine or closes; "Always Allow" saves the answer in
+  // Firefox, for Gecko tabs too. "Block" refuses this one request. Nothing
+  // is saved from a private window.
+  //
+  // Other permissions (location, notifications, screen capture) aren't
+  // asked about: the engines refuse them.
+  const PERMISSION_KINDS = ["camera", "microphone"];
+
+  function originOf(spec) {
+    try {
+      const url = new URL(spec);
+      return /^https?:$/.test(url.protocol) ? url.origin : "";
+    } catch (e) {
+      return "";
+    }
+  }
+
+  // true or false when Firefox already has an answer, null when it would ask.
+  function savedPermission(principal, kind) {
+    const saved = Services.perms.testExactPermissionFromPrincipal(principal, kind);
+    if (saved === Services.perms.ALLOW_ACTION) return true;
+    if (saved === Services.perms.DENY_ACTION) return false;
+    // Settings > Permissions > "Block new requests asking to access your ...".
+    if (Services.prefs.getIntPref(`permissions.default.${kind}`, 0) === Services.perms.DENY_ACTION) return false;
+    return null;
+  }
+
+  async function askPermission(tab, ev) {
+    const h = tab?._hybrid;
+    const reply = allow => send(ev.engine, { cmd: "permission-reply", req: ev.req, allow: !!allow });
+    const kinds = Array.isArray(ev.kinds) ? ev.kinds : [];
+    const origin = originOf(ev.origin || "");
+    if (!h || !origin || !kinds.length || !kinds.every(k => PERMISSION_KINDS.includes(k))) {
+      reply(false);
+      return;
+    }
+    const principal = Services.scriptSecurityManager.createContentPrincipalFromOrigin(origin);
+    const known = kinds.map(k => (h.allowed.get(origin)?.has(k) ? true : savedPermission(principal, k)));
+    if (known.includes(false) || known.every(v => v === true)) {
+      debug("permission", origin, kinds, known.includes(false) ? "refused" : "allowed", "without asking");
+      reply(!known.includes(false));
+      return;
+    }
+
+    const box = gBrowser.getNotificationBox(tab.linkedBrowser);
+    const value = `hybrid-permission-${ev.engine}-${ev.req}`;
+    const entry = { origin, kinds, answered: false, bar: null };
+    // Answers once. |remember| saves "allow" in Firefox's permissions.
+    entry.answer = (allow, remember = false) => {
+      if (entry.answered) return;
+      entry.answered = true;
+      h.permissionBars.delete(value);
+      if (tab._hybrid !== h) return; // the tab moved on; its request is gone
+      if (allow) {
+        if (!h.allowed.has(origin)) h.allowed.set(origin, new Set());
+        for (const k of kinds) h.allowed.get(origin).add(k);
+        if (remember && !isPrivate) {
+          for (const k of kinds) Services.perms.addFromPrincipal(principal, k, Services.perms.ALLOW_ACTION);
+        }
+      }
+      debug("permission", origin, kinds, allow ? "allowed" : "refused", remember ? "(saved)" : "");
+      reply(allow);
+    };
+    // Takes the bar down without answering the page (forgetPermissions).
+    entry.drop = () => {
+      entry.answered = true;
+      h.permissionBars.delete(value);
+      entry.close();
+    };
+    entry.close = () => {
+      try {
+        if (entry.bar?.parentNode) box.removeNotification(entry.bar);
+      } catch (e) {}
+    };
+    h.permissionBars.set(value, entry);
+
+    const what = kinds.length > 1 ? "camera and microphone" : kinds[0];
+    const buttons = [{ label: "Allow", accessKey: "A", callback: () => entry.answer(true) }];
+    if (!isPrivate) {
+      buttons.push({ label: "Always Allow", accessKey: "w", callback: () => entry.answer(true, true) });
+    }
+    buttons.push({ label: "Block", accessKey: "B", callback: () => entry.answer(false) });
+    try {
+      entry.bar = await box.appendNotification(
+        value,
+        {
+          label: `${new URL(origin).host} wants to use your ${what} in this ${LABEL[h.engine]} tab.`,
+          priority: box.PRIORITY_WARNING_MEDIUM,
+          // Closed without choosing: that is a "no".
+          eventCallback: why => {
+            if (why === "dismissed" || why === "removed") entry.answer(false);
+          },
+        },
+        buttons
+      );
+    } catch (e) {
+      log("could not ask about", what, e);
+      entry.answer(false);
+      return;
+    }
+    if (entry.answered) entry.close(); // answered or dropped while the bar was being made
+  }
+
+  // The tab left the site (or its engine): what was allowed there, and any
+  // bars still waiting, go with it.
+  function forgetPermissions(tab) {
+    const h = tab._hybrid;
+    if (!h) return;
+    h.allowed.clear();
+    for (const entry of [...h.permissionBars.values()]) entry.drop();
+  }
+
+  // Firefox's own "this tab is using the camera" mark on the tab.
+  function markSharing(tab) {
+    const m = tab._hybrid?.media;
+    if (m?.camera) tab.setAttribute("sharing", "camera");
+    else if (m?.microphone) tab.setAttribute("sharing", "microphone");
+    else tab.removeAttribute("sharing");
+  }
+
   // ------------------------------------------------------------------ UI --
 
   const css = `
@@ -1318,6 +1467,16 @@
             dead: tab.hasAttribute("hybrid-dead"),
             blocked: h?.blocked ?? 0,
             blockedLog: h?.blockedLog ?? [],
+            media: h?.media ?? null,
+            // Camera/microphone questions waiting in a bar on this tab.
+            permissionBars: h
+              ? [...h.permissionBars].map(([value, e]) => ({
+                  value,
+                  origin: e.origin,
+                  kinds: e.kinds,
+                  shown: !!gBrowser.getNotificationBox(tab.linkedBrowser).getNotificationWithValue(value),
+                }))
+              : [],
             loads: h?.loads ?? null, // finished page loads in this engine
             identity,
             identityOrigin: h?.identityOrigin ?? null,
@@ -1331,6 +1490,14 @@
         tooltip: engineButton.getAttribute("tooltiptext"),
       }),
       host: () => HybridHost.debugState(),
+      // Answer a camera/microphone bar as its buttons do.
+      answerPermission(index, value, allow, remember) {
+        const entry = tabAt(index)._hybrid?.permissionBars.get(value);
+        if (!entry) return false;
+        entry.answer(allow, remember);
+        entry.close();
+        return true;
+      },
       // Navigate or reload a tab as the address bar and reload button do.
       navigate(index, url) {
         const tab = tabAt(index);

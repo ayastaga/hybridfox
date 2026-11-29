@@ -22,6 +22,9 @@ Fixture pages used by the tests:
   /confirm          calls confirm() on load and reports the answer to /_log
   /permissions      asks for camera, microphone, location and notifications
                     on load and reports each outcome to /_log
+  /media?want=KIND  asks for the camera, the microphone or both (KIND:
+                    camera, microphone, both), keeps what it gets and
+                    reports granted, refused:ErrorName or unavailable
   /red              a red 100x100 square on white (for zoom tests)
   /third-party?via=HOST   loads an image from HOST (another origin)
   /ads-test         an ad script and a DoubleClick image (uBlock Origin)
@@ -215,6 +218,23 @@ Promise.all([
 ]).then(() => {
   document.getElementById('r').textContent = JSON.stringify(out);
   fetch('/_report?permissions=' + encodeURIComponent(JSON.stringify(out)));
+});
+</script>""")
+        if u.path == "/media":
+            return self.send("""<!doctype html><title>Media test</title>
+<body style="font:22px sans-serif;margin:30px"><p id=r>asking</p>
+<script>
+const want = new URLSearchParams(location.search).get('want') || 'camera';
+const ask = {video: want !== 'microphone', audio: want !== 'camera'};
+// The stream is kept, so the page goes on using the devices.
+const asked = (navigator.mediaDevices && navigator.mediaDevices.getUserMedia)
+  ? navigator.mediaDevices.getUserMedia(ask).then(s => { window.stream = s; return 'granted'; },
+                                                  e => 'refused:' + e.name)
+  : Promise.resolve('unavailable');
+asked.then(r => {
+  document.getElementById('r').textContent = r;
+  document.title = 'media ' + r;
+  fetch('/_report?media=' + encodeURIComponent(r));
 });
 </script>""")
         if u.path == "/red":

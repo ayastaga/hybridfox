@@ -469,6 +469,94 @@ def test_engine_visits_go_to_firefox_history(browser, site):
                       return window._h[url]""", url, what="visit in Firefox's history")
 
 
+# ------------------------------------------------- camera and microphone --
+
+@pytest.fixture
+def media_browser(request, tmp_path, site):
+    """A browser whose Chromium has made-up cameras and microphones, so a
+    request reaches the permission question instead of failing for want of
+    a device. (The flag adds devices; it doesn't answer the question.)"""
+    for path in (FIREFOX, HOSTS["blink"]):
+        if not os.access(path, os.X_OK):
+            pytest.skip(f"not built: {path}")
+    b = Browser(tmp_path, request.node.name,
+                env={"HYBRID_CHROMIUM_FLAGS": "--disable-gpu --use-fake-device-for-media-stream"})
+    site.reset()
+    yield b
+    b.quit()
+
+
+SET_CAMERA_PERMISSION = """
+    const p = Services.scriptSecurityManager.createContentPrincipalFromOrigin(arguments[0]);
+    Services.perms.addFromPrincipal(p, 'camera', Services.perms[arguments[1]]);"""
+GET_CAMERA_PERMISSION = """
+    const p = Services.scriptSecurityManager.createContentPrincipalFromOrigin(arguments[0]);
+    return Services.perms.testExactPermissionFromPrincipal(p, 'camera') === Services.perms.ALLOW_ACTION;"""
+
+
+def camera_bar(b, i):
+    t = b.wait_tab(i, lambda t: t["permissionBars"] and t["permissionBars"][0]["shown"], what="camera bar")
+    return t["permissionBars"][0]
+
+
+def test_camera_request_asks_in_a_bar(media_browser, site):
+    """A Blink page asking for the camera gets nothing until the bar on its
+    tab is answered. "Allow" holds for the visit (a reload isn't asked
+    again) and isn't saved in Firefox; the engine button says the camera
+    is on."""
+    b = media_browser
+    i = b.m.js("return HybridTest.openTab(arguments[0], 'blink')", site.url("/media?want=camera"))
+    bar = camera_bar(b, i)
+    assert bar["kinds"] == ["camera"] and bar["origin"] == site.base, bar
+    assert not [e for e in site.log() if e["path"] == "/_report"], "the page got an answer before the bar did"
+    assert b.m.js("return HybridTest.answerPermission(arguments[0], arguments[1], true, false)", i, bar["value"])
+    assert site.report("media") == "granted"
+    t = b.wait_tab(i, lambda t: t["media"] and t["media"]["camera"], what="camera reported in use")
+    assert not t["permissionBars"], t
+    assert "camera on" in b.m.js("return HybridTest.engineButton().label")
+    assert b.m.js(GET_CAMERA_PERMISSION, site.base) is False  # not saved
+    site.reset()
+    b.m.js("HybridTest.reload(arguments[0])", i)
+    assert site.report("media") == "granted"
+    assert not b.tab(i)["permissionBars"]
+
+
+def test_camera_block_refuses_once(media_browser, site):
+    b = media_browser
+    i = b.m.js("return HybridTest.openTab(arguments[0], 'blink')", site.url("/media?want=camera"))
+    bar = camera_bar(b, i)
+    b.m.js("return HybridTest.answerPermission(arguments[0], arguments[1], false, false)", i, bar["value"])
+    assert site.report("media").startswith("refused:")
+    # Not remembered: the page may ask again, and is asked about again.
+    site.reset()
+    b.m.js("HybridTest.reload(arguments[0])", i)
+    camera_bar(b, i)
+
+
+def test_camera_always_allow_is_saved_in_firefox(media_browser, site):
+    b = media_browser
+    i = b.m.js("return HybridTest.openTab(arguments[0], 'blink')", site.url("/media?want=camera"))
+    bar = camera_bar(b, i)
+    b.m.js("return HybridTest.answerPermission(arguments[0], arguments[1], true, true)", i, bar["value"])
+    assert site.report("media") == "granted"
+    assert b.m.js(GET_CAMERA_PERMISSION, site.base) is True
+    # A new tab finds the saved answer and doesn't ask.
+    site.reset()
+    j = b.m.js("return HybridTest.openTab(arguments[0], 'blink')", site.url("/media?want=camera"))
+    assert site.report("media") == "granted"
+    assert not b.tab(j)["permissionBars"]
+
+
+def test_firefox_camera_block_applies_to_engine_tabs(media_browser, site):
+    """A site blocked from the camera in Firefox's settings is refused in
+    engine tabs too, without a bar."""
+    b = media_browser
+    b.m.js(SET_CAMERA_PERMISSION, site.base, "DENY_ACTION")
+    i = b.m.js("return HybridTest.openTab(arguments[0], 'blink')", site.url("/media?want=camera"))
+    assert site.report("media").startswith("refused:")
+    assert not b.tab(i)["permissionBars"]
+
+
 def test_no_chromium_profile_left_on_disk(tmp_path, site):
     """Chromium's working folder lives in $XDG_RUNTIME_DIR and is deleted on exit."""
     from browserlib import Browser as B

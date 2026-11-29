@@ -36,7 +36,7 @@ const COOKIE_CMDS = new Set(["cookies-replace", "cookie-set", "cookie-del", "coo
 const SEPARATE_PREF = "hybrid.separateSites";
 // Commands that never wait behind queued tab commands.
 const BYPASS = new Set([
-  ...COOKIE_CMDS, "attach", "detach", "quit", "unfocus", "dialog-reply", "private-end",
+  ...COOKIE_CMDS, "attach", "detach", "quit", "unfocus", "dialog-reply", "permission-reply", "private-end",
   "classified", "protection-reset", "bridge-mode",
 ]);
 
