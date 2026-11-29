@@ -326,7 +326,7 @@ a link clicked in a page, back and forward.
 
 **Page problems, by engine.** Every tab lists what went wrong on its page:
 errors nobody caught, and requests that failed or came back with an error
-status (400 and up). The engine button counts them ("Blink · 3 problems"),
+status (400 and up), and `console.error` calls. The engine button counts them ("Blink · 3 problems"),
 and *Page Problems…* in its menu lists them, for a compared tab with a
 section per engine. Requests Firefox's protections blocked aren't problems.
 The list empties when the tab loads another page. What a page puts in an
@@ -349,8 +349,8 @@ Limits:
   that address.
 - Scrolling, form input and anything else inside the page isn't mirrored.
 - Groups aren't kept across a restart.
-- `console.error` calls are listed for Blink and WebKit tabs, not Gecko
-  tabs. A popup's errors in WebKit are listed under the tab that opened it.
+- A popup's errors in WebKit are listed under the tab that opened it.
+- A failed address is listed once per page, however often it was asked for.
 - At most 200 problems per page are kept, 50 shown per engine.
 
 ### What each engine gets
@@ -374,7 +374,7 @@ but no test covers it for that engine.
 | Sandbox | Firefox's own | needs user namespaces or the setuid helper | where bubblewrap works |
 | Compared with the others | yes | yes | yes |
 | Uncaught errors listed | yes | yes | yes |
-| `console.error` listed | no | yes | yes |
+| `console.error` listed | yes | yes | yes |
 | Failed requests listed | yes | yes | yes |
 
 Inside an engine tab, the address bar, bookmarks, search, back, forward and

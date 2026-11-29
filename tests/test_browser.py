@@ -593,6 +593,7 @@ def has_problem(t, kind, **want):
 
 def page_problems_listed(t):
     return (has_problem(t, "error", text="boom-uncaught")
+            and has_problem(t, "error", text="boom-console")
             and has_problem(t, "request", url="/missing.png", status=404)
             and has_problem(t, "request", url="/missing.json", status=404))
 
@@ -603,6 +604,8 @@ def test_gecko_tab_collects_page_problems(browser, site):
     i = browser.m.js("return HybridTest.openTab(arguments[0])", site.url("/problems"))
     t = browser.wait_tab(i, page_problems_listed, what="the page's problems in the Gecko tab")
     print(f"gecko problems: {t['problems']}")  # shown with pytest -rP
+    urls = [p["url"] for p in t["problems"] if p["kind"] == "request"]
+    assert len(urls) == len(set(urls)), f"a failed address listed twice: {urls}"
     assert "problem" in browser.m.js("return HybridTest.engineButton().label")
 
 

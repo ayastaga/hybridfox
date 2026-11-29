@@ -1180,14 +1180,18 @@
     const list = tab._hybrid ? tab._hybrid.problems : (tab._problems = tab._problems || []);
     if (list.length >= MAX_PROBLEMS) return;
     const text = v => (typeof v === "string" ? v.slice(0, 1000) : "");
-    list.push({
+    const entry = {
       kind: p.kind === "request" ? "request" : "error",
       text: text(p.text),
       source: text(p.source),
       line: Number.isInteger(p.line) ? p.line : 0,
       url: text(p.url),
       status: Number.isInteger(p.status) ? p.status : 0,
-    });
+    };
+    // One entry per failed address: an engine may ask twice (a retry, a
+    // second look for the cache) or report one failure by two routes.
+    if (entry.kind === "request" && list.some(q => q.kind === "request" && q.url === entry.url)) return;
+    list.push(entry);
     if (tab.selected) updateChrome();
   }
 
@@ -1202,17 +1206,76 @@
     }
   }
 
-  const consoleListener = {
-    observe(msg) {
+  // A Gecko page's errors are only visible in the process running the
+  // page, so a small frame script there listens for them (uncaught errors
+  // through the console service, console.error through its notification)
+  // and sends them here. It runs in every tab of this window; each copy
+  // reports only its own tab's page.
+  const problemFrameScript = function () {
+    /* eslint-env mozilla/frame-script */
+    const mine = id => {
       try {
-        if (!(msg instanceof Ci.nsIScriptError) || msg.isFromChromeContext || !msg.innerWindowID) return;
-        if (msg.flags & (Ci.nsIScriptError.warningFlag | Ci.nsIScriptError.infoFlag)) return;
-        const tab = geckoTabOf(WindowGlobalParent.getByInnerWindowId(msg.innerWindowID)?.browsingContext);
-        if (tab) addProblem(tab, { kind: "error", text: msg.errorMessage, source: msg.sourceName, line: msg.lineNumber });
+        return WindowGlobalChild.getByInnerWindowId(id)?.browsingContext?.top === docShell.browsingContext;
+      } catch (e) {
+        return false;
+      }
+    };
+    const report = p => {
+      try {
+        sendAsyncMessage("hybrid:problem", p);
       } catch (e) {}
-    },
+    };
+    const errors = {
+      observe(msg) {
+        try {
+          if (!(msg instanceof Ci.nsIScriptError) || !msg.innerWindowID || !mine(msg.innerWindowID)) return;
+          if (msg.flags & (Ci.nsIScriptError.warningFlag | Ci.nsIScriptError.infoFlag)) return;
+          report({
+            kind: "error",
+            text: String(msg.errorMessage),
+            source: String(msg.sourceName || ""),
+            line: msg.lineNumber | 0,
+          });
+        } catch (e) {}
+      },
+    };
+    const calls = {
+      observe(subject) {
+        try {
+          const m = subject.wrappedJSObject;
+          if (!m || m.level !== "error" || !mine(m.innerID)) return;
+          const words = Array.prototype.map.call(m.arguments || [], a => {
+            try {
+              return String(a);
+            } catch (e) {
+              return "?";
+            }
+          });
+          report({ kind: "error", text: words.join(" "), source: String(m.filename || ""), line: m.lineNumber | 0 });
+        } catch (e) {}
+      },
+    };
+    Services.console.registerListener(errors);
+    Services.obs.addObserver(calls, "console-api-log-event");
+    addEventListener("unload", () => {
+      try {
+        Services.console.unregisterListener(errors);
+        Services.obs.removeObserver(calls, "console-api-log-event");
+      } catch (e) {}
+    });
   };
-  Services.console.registerListener(consoleListener);
+  const problemFrameScriptURL =
+    "data:application/javascript;charset=utf-8," + encodeURIComponent(`(${problemFrameScript})();`);
+  const onProblemMessage = msg => {
+    const tab = gBrowser.getTabForBrowser(msg.target);
+    if (tab && !tab._hybrid && msg.data?.kind === "error") addProblem(tab, msg.data);
+  };
+  try {
+    window.messageManager.addMessageListener("hybrid:problem", onProblemMessage);
+    window.messageManager.loadFrameScript(problemFrameScriptURL, true); // true: tabs opened later too
+  } catch (e) {
+    log("page errors in Gecko tabs won't be listed", e);
+  }
 
   const requestObserver = {
     observe(subject) {
@@ -1243,8 +1306,9 @@
 
   window.addEventListener("unload", () => {
     try {
-      Services.console.unregisterListener(consoleListener);
       Services.obs.removeObserver(requestObserver, "http-on-stop-request");
+      window.messageManager.removeMessageListener("hybrid:problem", onProblemMessage);
+      window.messageManager.removeDelayedFrameScript(problemFrameScriptURL);
     } catch (e) {}
   });
 
