@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <webkit2/webkit2.h>
 
 /* ------------------------------------------------------------------ out -- */
@@ -78,6 +79,62 @@ static void log_msg(const char *msg) {
 }
 
 static gboolean g_quitting = FALSE;
+
+/* -------------------------------------------------------------- sandbox -- */
+/* WebKit's sandbox runs each page's process inside bubblewrap (bwrap), away
+ * from your files and the other processes. WebKitGTK leaves it off unless
+ * asked, and when asked it must work: a web process that can't be sandboxed
+ * doesn't start. So try bwrap first, with the kind of sandbox WebKit makes
+ * (its own user, process and mount namespaces), and turn the sandbox on
+ * only where that works. It doesn't where unprivileged user namespaces are
+ * restricted and bwrap has no exemption.
+ *
+ * HYBRID_WEBKIT_SANDBOX=0 keeps it off, =1 turns it on without trying. */
+static gboolean g_sandbox = FALSE;
+
+static gboolean bwrap_works(char **why) {
+  char *argv[] = {"bwrap", "--unshare-all", "--share-net", "--die-with-parent", "--ro-bind", "/", "/",
+                  "--dev", "/dev", "--proc", "/proc", "true", NULL};
+  int status = 0;
+  gchar *err_text = NULL;
+  GError *err = NULL;
+  if (!g_spawn_sync(NULL, argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL, NULL, NULL, NULL, &err_text,
+                    &status, &err)) {
+    *why = g_strdup(err->message);
+    g_error_free(err);
+    return FALSE;
+  }
+  gboolean ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  if (!ok) *why = g_strdup(err_text && *err_text ? g_strstrip(err_text) : "bwrap failed");
+  g_free(err_text);
+  return ok;
+}
+
+static void decide_sandbox(void) {
+  const char *want = getenv("HYBRID_WEBKIT_SANDBOX");
+  if (want && !strcmp(want, "0")) {
+    g_sandbox = FALSE;
+  } else if (want && !strcmp(want, "1")) {
+    g_sandbox = TRUE;
+  } else {
+    char *why = NULL;
+    g_sandbox = bwrap_works(&why);
+    if (!g_sandbox) {
+      char *msg = g_strdup_printf("sandbox off: bwrap can't make one here (%s)", why ? why : "?");
+      log_msg(msg);
+      g_free(msg);
+    }
+    g_free(why);
+  }
+}
+
+/* Every jar's context is made here, so all of them are sandboxed alike. */
+static WebKitWebContext *new_context(void) {
+  /* Ephemeral: cookies, storage, cache and history stay in memory. */
+  WebKitWebContext *context = webkit_web_context_new_ephemeral();
+  if (g_sandbox) webkit_web_context_set_sandbox_enabled(context, TRUE);
+  return context;
+}
 static double g_scale = 1.0;  /* Firefox's device scale */
 
 /* ------------------------------------------------------------------ X11 -- */
@@ -276,8 +333,7 @@ static Jar *get_jar(const char *name) {
   if (jar) return jar;
   jar = g_new0(Jar, 1);
   jar->name = g_strdup(name);
-  /* Ephemeral: cookies, storage, cache and history stay in memory. */
-  jar->context = webkit_web_context_new_ephemeral();
+  jar->context = new_context();
   webkit_cookie_manager_set_accept_policy(jar_cookies(jar), WEBKIT_COOKIE_POLICY_ACCEPT_NO_THIRD_PARTY);
   g_signal_connect(jar_cookies(jar), "changed", G_CALLBACK(on_cookies_changed), jar);
   jar->snapshot = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)soup_cookie_free);
@@ -1213,6 +1269,7 @@ int main(int argc, char **argv) {
     g_setenv("GDK_SCALE", s, TRUE);
   }
   gtk_init(&argc, &argv);
+  decide_sandbox();
   dpy = gdk_x11_get_default_xdisplay();
   XSetErrorHandler(x_error);
   wins = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
@@ -1235,7 +1292,7 @@ int main(int argc, char **argv) {
   g_timeout_add(30, poll_pointer, NULL);
   /* Tell the shell whether WebKit's sandbox is on. Asked of a context made
    * the way get_jar() makes them, so it is what tabs will get. */
-  WebKitWebContext *probe = webkit_web_context_new_ephemeral();
+  WebKitWebContext *probe = new_context();
   JsonBuilder *ready = event("ready", -1);
   add_bool(ready, "sandbox", webkit_web_context_get_sandbox_enabled(probe));
   g_object_unref(probe);

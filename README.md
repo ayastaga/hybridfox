@@ -8,11 +8,11 @@ Several engines, one browser. Firefox on the outside, with Gecko, Blink and WebK
 
 Some sites break in Firefox, or just refuse to load in it. The usual fix is to open Chrome and sign in all over again.
 
-HybridFox lets you switch the engine of the tab you're already on. Same window, same tab strip, still signed in. It's a Firefox with two extra engines, not a new browser built from scratch.
+HybridFox lets you switch the engine of the tab you're already on. Same window, same tab strip, and on most sites still signed in. It's a Firefox with two extra engines, not a new browser built from scratch.
 
-- **Three engines per tab**: Gecko by default, Blink (Chromium 156 via CEF) or WebKit (WebKitGTK) when you need them
-- **One session**: cookies are shared, so signing in or out on one engine applies to all of them, including tabs that are already open
-- **Your Firefox extensions still filter**: request blockers like uBlock Origin decide what a Blink tab is allowed to load
+- **Three engines per tab**: Gecko by default, Blink (Chromium 156 via CEF) when a site needs it, and WebKit (WebKitGTK) as an experimental third, with fewer protections than the other two
+- **Sign-ins carry over**: cookies are shared, so signing in or out on one engine applies to all of them, including tabs that are already open. Best effort: a site that keeps its sign-in outside cookies will ask again
+- **Your Firefox extensions still filter**: request blockers like uBlock Origin decide what a Blink tab is allowed to load. Request blocking only, and not all of it: what is and isn't covered is measured in [docs/extension-bridge.md](docs/extension-bridge.md)
 - **Firefox's protections follow you**: Safe Browsing and Enhanced Tracking Protection apply to Blink tabs
 - **Private windows work**: other engines get an in-memory profile that's thrown away with the private session
 - **Site rules**: "always open this site in Chromium", plus an offer to switch when a page says your browser isn't supported
@@ -24,6 +24,8 @@ HybridFox lets you switch the engine of the tab you're already on. Same window, 
 ## Status
 
 A working prototype, Linux only. It runs an official, unmodified Firefox and drives the other engines as helper processes drawn inside Firefox's window (X11, so XWayland on Wayland desktops). Expect rough edges.
+
+The Firefox and Chromium builds are pinned, and Firefox's own updater is off, so engine security updates arrive when the pins move (`./setup.sh --update`), not by themselves. CI tests the latest Firefox and CEF releases every week to show when that is safe.
 
 ## Install
 
@@ -44,7 +46,7 @@ chmod +x setup.sh hybridfox make-deb.sh
 ./hybridfox
 ```
 
-Fedora and Arch package names, the `.deb` build, and the Chromium sandbox setup are in [docs/details.md](docs/details.md).
+Fedora and Arch package names, the `.deb` build, and the sandbox setup are in [docs/details.md](docs/details.md).
 
 ## Usage
 

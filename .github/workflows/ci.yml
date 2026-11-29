@@ -1,9 +1,26 @@
 name: CI
 
+# Two kinds of run:
+#   pinned  every push and pull request: the Firefox and CEF builds pinned
+#           in versions.json.
+#   latest  every Monday, or by hand with "latest" ticked: the pins are
+#           first moved to the newest Firefox and CEF releases
+#           (./setup.sh --update), so an engine update that breaks the glue
+#           shows up within a week instead of when someone next re-pins.
+#           Nothing is committed: the new versions.json is attached to the
+#           run, ready to commit if it passed; if it failed, the glue needs
+#           work before the pins can move.
 on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      latest:
+        description: Test the latest Firefox and CEF releases instead of the pinned ones
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 6 * * 1"  # Mondays, 06:17 UTC
 
 jobs:
   test:
@@ -12,6 +29,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
+      LATEST: ${{ github.event_name == 'schedule' || inputs.latest == true }}
       # Ubuntu 23.10+ restricts unprivileged user namespaces, which
       # Chromium's sandbox needs; runners can't install the setuid helper.
       HYBRID_NO_SANDBOX: "1"
@@ -31,15 +49,42 @@ jobs:
             xvfb xauth fonts-dejavu-core python3-xlib python3-pytest python3-pil
 
       - name: Cache downloads (Firefox, CEF, test add-ons)
+        if: env.LATEST != 'true'
         uses: actions/cache@v4
         with:
           path: third_party
           key: third-party-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('versions.json') }}
 
       - name: Download pinned builds and build the engine hosts
+        if: env.LATEST != 'true'
         run: |
           ./setup.sh
           python3 scripts/deps.py fetch-test-addons
+
+      - name: Move the pins to the latest releases and build the engine hosts
+        if: env.LATEST == 'true'
+        run: |
+          pins() { python3 -c "import json; v = json.load(open('versions.json')); print('Firefox', v['firefox']['version'] + ', CEF', v['cef']['version'])"; }
+          before="$(pins)"
+          ./setup.sh --update
+          python3 scripts/deps.py fetch-test-addons
+          {
+            echo "### Latest engines"
+            echo "- Pinned in the repository: $before"
+            echo "- Tested in this run: $(pins)"
+            if git diff --quiet -- versions.json; then
+              echo "- The pins are already the latest releases."
+            else
+              echo "- If the tests below pass, the attached versions.json can be committed as it is."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the updated versions.json
+        if: env.LATEST == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: versions-latest
+          path: versions.json
 
       - name: Engine protocol, downloads and repository tests
         run: >

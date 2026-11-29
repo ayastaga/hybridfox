@@ -45,6 +45,70 @@ def test_ready_reports_sandbox_state(engine, start_host):
         assert ready["sandbox"] is False, ready
 
 
+def descendants(pid):
+    """(pid, name) of every process below |pid|, from /proc."""
+    import os
+    children = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat") as f:
+                stat = f.read()
+        except OSError:
+            continue  # it exited meanwhile
+        name = stat[stat.index("(") + 1:stat.rindex(")")]
+        parent_pid = int(stat[stat.rindex(")") + 2:].split()[1])
+        children.setdefault(parent_pid, []).append((int(entry), name))
+    found, todo = [], [pid]
+    while todo:
+        for child in children.get(todo.pop(), []):
+            found.append(child)
+            todo.append(child[0])
+    return found
+
+
+def webkit_host_built():
+    import os
+    from hostlib import HOSTS
+    if not os.access(HOSTS["webkit"], os.X_OK):
+        pytest.skip("webkit host isn't built")
+
+
+def test_webkit_sandbox_can_be_kept_off(start_host, site):
+    webkit_host_built()
+    h = start_host("webkit", {"HYBRID_WEBKIT_SANDBOX": "0"})
+    assert next(e for e in h.events if e["event"] == "ready")["sandbox"] is False
+    h.create(1, site.url("/"))
+    assert not [name for _, name in descendants(h.proc.pid) if name == "bwrap"]
+
+
+def test_webkit_pages_run_in_the_sandbox(start_host, parent, site):
+    """Where bubblewrap can make a sandbox, the host turns WebKit's on by
+    itself: pages then run under bwrap, and still load, render, get
+    Firefox's cookies and report their own."""
+    webkit_host_built()
+    h = start_host("webkit", {"HYBRID_WEBKIT_SANDBOX": "auto"})
+    if not next(e for e in h.events if e["event"] == "ready")["sandbox"]:
+        why = [e["msg"] for e in h.events if e["event"] == "log" and "sandbox" in e["msg"]]
+        pytest.skip(f"bubblewrap can't make a sandbox on this machine: {why}")
+    h.send(cmd="cookies-replace", jar="normal", cookies=[ALICE])
+    h.wait_event("cookies-ready", jar="normal")
+    h.create(1, site.url("/"))
+    assert site.wait_for(lambda e: e["path"] == "/")["user"] == "alice"
+    below = descendants(h.proc.pid)
+    assert [name for _, name in below if name == "bwrap"], below
+    # The signed-in account page is green (#e6f4ec).
+    deadline = time.time() + 10
+    while not close_to(parent.pixel(20, TOP + 300), (0xE6, 0xF4, 0xEC)) and time.time() < deadline:
+        time.sleep(0.3)
+    assert close_to(parent.pixel(20, TOP + 300), (0xE6, 0xF4, 0xEC)), parent.pixel(20, TOP + 300)
+    h.mark()
+    h.send(cmd="navigate", id=1, url=site.url("/login?u=bob"))
+    ev = h.wait(lambda e: e["event"] == "cookie-set" and e["name"] == "session", 10, "cookie-set")
+    assert ev["value"] == "bob"
+
+
 def test_marker_applied_late_still_attaches(engine, parent):
     """Firefox may retitle its window while an engine looks for the marker
     (so the shell re-applies it); the host must keep looking until it shows."""

@@ -39,8 +39,10 @@
   const NO_SANDBOX_TIP = {
     blink:
       " Chromium’s sandbox is off, so a page that takes over Chromium isn’t contained: " +
-      "see “Chromium’s sandbox” in the README to turn it on.",
-    webkit: " WebKit’s sandbox is off, so a page that takes over WebKit isn’t contained.",
+      "see “Sandboxes” in docs/details.md to turn it on.",
+    webkit:
+      " WebKit’s sandbox is off, so a page that takes over WebKit isn’t contained: " +
+      "bubblewrap (bwrap) can’t create one on this system, see “Sandboxes” in docs/details.md.",
   };
 
   let winId = null; // assigned when this window registers, at the end

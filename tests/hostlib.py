@@ -119,6 +119,10 @@ class Host:
         full_env = {
             **os.environ,
             "HYBRID_NO_SANDBOX": "1",
+            # WebKit's sandbox is off too unless a test (or the caller, for
+            # the whole run: HYBRID_WEBKIT_SANDBOX=auto) asks for it, so the
+            # suite runs the same on machines that can't sandbox, like CI.
+            "HYBRID_WEBKIT_SANDBOX": os.environ.get("HYBRID_WEBKIT_SANDBOX", "0"),
             # Xvfb has no GPU; software rendering keeps pixels deterministic.
             "HYBRID_CHROMIUM_FLAGS": os.environ.get("HYBRID_CHROMIUM_FLAGS", "--disable-gpu"),
             **(env or {}),

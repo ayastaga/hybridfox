@@ -1,8 +1,8 @@
 # HybridFox in detail
 
 The short version is in the [README](../README.md). This page has the rest:
-requirements for other distributions, the `.deb` package, Chromium's
-sandbox, each feature with the tests behind it, how it works, the tests,
+requirements for other distributions, the `.deb` package, the engines'
+sandboxes, each feature with the tests behind it, how it works, the tests,
 troubleshooting and the full list of known limits.
 
 HybridFox runs an unmodified, official Firefox build, Chromium 156 through
@@ -86,9 +86,13 @@ your machine's processor and is about 400 MB. Remove it with
 so it is for your own machines: read
 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) before sharing it.
 
-### Chromium's sandbox
+### Sandboxes
 
-Chromium's sandbox needs unprivileged user namespaces. Ubuntu 23.10 and later
+Each engine can run its pages in a sandbox of its own, which keeps a page
+that takes over the engine away from your files and other programs. Both
+depend on what the system allows.
+
+**Chromium's sandbox** needs unprivileged user namespaces. Ubuntu 23.10 and later
 restrict them, and the launcher then warns that Chromium tabs run without the
 sandbox. To enable it, run once (paths are printed in the warning):
 
@@ -97,17 +101,32 @@ sudo chown root:root engine/build/out/chrome-sandbox
 sudo chmod 4755 engine/build/out/chrome-sandbox
 ```
 
-The browser says so too, since a terminal warning is easy to miss (and
-never seen when starting from the app menu): each engine reports whether
-its sandbox is on when it starts, and while it's off the engine button reads
-"Blink · no sandbox", with the reason in its tooltip. The same goes for
-WebKit tabs: HybridFox doesn't turn on WebKitGTK's sandbox yet.
+**WebKit's sandbox** runs each page's process inside bubblewrap (`bwrap`,
+installed with WebKitGTK). WebKitGTK leaves it off unless asked, and once
+asked a page that can't be sandboxed doesn't load at all, so the WebKit host
+tries `bwrap` when it starts and turns the sandbox on only where that
+works. Where it doesn't (user namespaces restricted, and no exemption for
+`bwrap`), WebKit tabs run without it, and the reason is in the terminal
+output (`[hybrid] webkit: sandbox off: ...`). `HYBRID_WEBKIT_SANDBOX=0`
+keeps it off; `=1` turns it on without trying first.
+*Tests:* `test_webkit_pages_run_in_the_sandbox` (skipped where `bwrap`
+can't make a sandbox), `test_webkit_sandbox_can_be_kept_off`. Untested with
+the sandbox on: everything else, including a real camera or microphone.
+
+**The browser says which it is**, since a terminal warning is easy to miss
+(and never seen when starting from the app menu): each engine reports
+whether its sandbox is on when it starts, and while it's off the engine
+button reads "Blink · no sandbox" or "WebKit · no sandbox", with the reason
+in its tooltip.
 *Tests:* `test_ready_reports_sandbox_state`,
-`test_engine_button_says_sandbox_is_off`. Untested: the button with the
+`test_engine_button_says_sandbox_is_off`. Untested: the button with a
 sandbox on, and WebKit's label.
 
-The automated tests run without the sandbox (`HYBRID_NO_SANDBOX=1`): CI
-runners restrict user namespaces too.
+The automated tests run both engines without their sandboxes
+(`HYBRID_NO_SANDBOX=1`, `HYBRID_WEBKIT_SANDBOX=0`), apart from the WebKit
+sandbox tests above: CI runners restrict user namespaces. To run the whole
+suite with WebKit's sandbox where it works, set
+`HYBRID_WEBKIT_SANDBOX=auto` before `pytest`.
 
 ## Using it
 
@@ -398,6 +417,11 @@ not in Firefox.
 
 ## What's tested
 
+CI also runs the suite every Monday against the latest Firefox and CEF
+releases instead of the pinned ones (`./setup.sh --update` first; nothing
+is committed), so an engine update that breaks HybridFox shows up within a
+week. A passing run attaches the updated `versions.json`, ready to commit.
+
 Every run of the suite (CI on each push, Ubuntu 24.04 x86_64; and Ubuntu
 26.04 aarch64 under `xvfb-run`) covers:
 
@@ -405,7 +429,8 @@ Every run of the suite (CI on each push, Ubuntu 24.04 x86_64; and Ubuntu
   and WebKit): attaching to a window with Firefox's non-default visual,
   rendering, zoom, cookies in and out (including SameSite-only changes),
   popups that keep `window.opener`, dialogs, private-profile discard, focus
-  handover, clean exit, the sandbox state each host reports, camera and
+  handover, clean exit, the sandbox state each host reports (and for
+  WebKit, pages running under its sandbox where `bwrap` works), camera and
   microphone requests passed on and answered, and other device permissions
   refused; for WebKit also cookie changes arriving without the poll; for Blink also fail-closed checks, substituted and
   redirected responses, and that every subresource is checked.
@@ -417,6 +442,14 @@ Every run of the suite (CI on each push, Ubuntu 24.04 x86_64; and Ubuntu
   engine start page, the engine button's "no sandbox" label, the camera
   bar in Blink tabs (allow, always allow, block, and Firefox's own block),
   and that no Chromium folder is left on disk.
+- **A random sequence** (`test_random_tab_operations_keep_the_browser_consistent`):
+  40 steps of opening, closing, selecting, navigating, reloading and
+  switching the engine of tabs, with one Blink crash, checking after each
+  step that every tab is on the engine and address it should be, that the
+  engine really loaded the page, and that nothing is leaked, dead or stuck;
+  then that a sign-in reaches every tab. Steps run one after another, so it
+  doesn't cover operations that overlap. `HYBRID_STRESS_SEED` and
+  `HYBRID_STRESS_STEPS` choose another sequence.
 - **Downloads** (`tests/test_deps.py`): checksums enforced, pins respected.
 - **Past mistakes** (`tests/test_repo.py`), such as the engine's library
   search path.
@@ -425,7 +458,8 @@ Not tested automatically: HiDPI and fractional scaling, Wayland/XWayland
 on a real desktop, a window manager (the tests run without one), keyboard
 shortcuts inside engine tabs, the engine menus and context menus, session
 restore, dragging tabs between windows, Firefox's prompt for engine
-dialogs, the `.deb` package, engine tabs with a sandbox switched on,
+dialogs, the `.deb` package, Chromium tabs with the sandbox on, the
+browser as a whole with WebKit's sandbox on,
 WebKit crash recovery, a real camera or microphone, and Fedora or Arch.
 
 ## Troubleshooting
@@ -444,6 +478,10 @@ WebKit crash recovery, a real camera or microphone, and Fedora or Arch.
   process crashes:
   `HYBRID_CHROMIUM_FLAGS="--disable-gpu" ./hybridfox`. Any Chromium switches can
   be passed this way.
+- **WebKit tabs stay blank, or the button says "WebKit · stopped":** if
+  that started with the sandbox on (no "no sandbox" on the button), try
+  `HYBRID_WEBKIT_SANDBOX=0 ./hybridfox` and please report your
+  distribution.
 - **Nothing happens when switching engines:** run `./hybridfox --debug` and look
   for lines starting with `[hybrid]`.
 
@@ -467,8 +505,8 @@ WebKit crash recovery, a real camera or microphone, and Fedora or Arch.
   doesn't let the placeholder take on the page's address.
 - WebKit tabs get Safe Browsing on page loads, but not yet tracking
   protection or extension filtering of the requests inside pages.
-- WebKit tabs run without WebKitGTK's sandbox: HybridFox doesn't turn it on
-  yet. The engine button shows "WebKit · no sandbox" while that is so.
+- An engine's sandbox is only on where the system lets it be made; see
+  [Sandboxes](#sandboxes). The engine button shows "no sandbox" otherwise.
 - WebKit matches Firefox's scale with zoom on fractional display scales, so
   images can look slightly soft there.
 - Sites stored in Chromium (localStorage, IndexedDB) are forgotten when the
@@ -549,4 +587,7 @@ THIRD_PARTY_NOTICES.md  licences and trademarks of what HybridFox uses
    Wayland, correct stacking of in-window dialogs and no XWayland.
 3. Chromium tabs in every window, find-in-page, printing, downloads through
    Firefox's download manager.
-4. Load the engine into Firefox's own process.
+
+Not planned: loading an engine into Firefox's own process. Separate
+processes are what keep an engine crash from taking the browser down
+(`test_engine_crash_reopens_tabs`).

@@ -59,6 +59,8 @@ class Browser:
                 "MOZ_REMOTE_ALLOW_SYSTEM_ACCESS": "1",
                 "HYBRID_DEBUG": "1",
                 "HYBRID_NO_SANDBOX": "1",
+                # See hostlib.Host: off unless asked for.
+                "HYBRID_WEBKIT_SANDBOX": os.environ.get("HYBRID_WEBKIT_SANDBOX", "0"),
                 "HYBRID_CHROMIUM_FLAGS": os.environ.get("HYBRID_CHROMIUM_FLAGS", "--disable-gpu"),
                 **(env or {}),
             },

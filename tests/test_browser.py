@@ -469,6 +469,169 @@ def test_engine_visits_go_to_firefox_history(browser, site):
                       return window._h[url]""", url, what="visit in Firefox's history")
 
 
+# ------------------------------------------------------------------ stress --
+
+def test_random_tab_operations_keep_the_browser_consistent(browser, site):
+    """Opens, closes, selects, navigates, reloads and switches the engine of
+    tabs at random, and crashes Blink once along the way. After every step
+    the browser's picture must be whole: each tab is on the engine and
+    address it should be, the page was really loaded by that engine (the
+    test site saw it ask), engine tab ids are unique and are exactly the
+    ones HybridHost tracks, no tab is dead and no engine has given up or has
+    commands stuck in its queue. At the end a sign-in made in one tab must
+    show in all the others.
+
+    Each step waits for the one before, so this finds states that go wrong,
+    not races between overlapping operations. The sequence comes from a
+    seed: HYBRID_STRESS_SEED (default 1) and HYBRID_STRESS_STEPS (default
+    40) choose another; a failure names the seed and the steps so far."""
+    import random
+    seed = int(os.environ.get("HYBRID_STRESS_SEED", "1"))
+    steps = int(os.environ.get("HYBRID_STRESS_STEPS", "40"))
+    rng = random.Random(seed)
+    engines = ["gecko", "blink"] + (["webkit"] if os.access(HOSTS["webkit"], os.X_OK) else [])
+    m = browser.m
+    model = []  # one {"engine", "n", "url"} per tab, in tab-strip order
+    history = []
+    numbers = iter(range(1, 10 ** 6))
+
+    def page():
+        n = next(numbers)
+        return n, site.url(f"/?n={n}")
+
+    def loads(tab, user=None):
+        """How often the tab's engine asked the site for the tab's page."""
+        return sum(1 for e in site.log()
+                   if e["path"] == "/" and e["query"] == f"n={tab['n']}" and e["engine"] == tab["engine"]
+                   and (user is None or e["user"] == user))
+
+    def eventually(check, timeout=15):
+        deadline = time.time() + timeout
+        while True:
+            try:
+                return check()
+            except AssertionError:
+                if time.time() > deadline:
+                    raise
+                time.sleep(0.2)
+
+    def loaded(i, before, user=None):
+        """Tab i asked for its page again (more often than |before|) and
+        has settled on it."""
+        tab = model[i]
+
+        def asked():
+            assert loads(tab, user) > before, f"tab {i} never loaded {tab} (seen {before} times before)"
+        eventually(asked, timeout=30)
+        browser.wait_tab(i, lambda t: t["engine"] == tab["engine"] and t["url"] == tab["url"] and not t["loading"],
+                         what=f"tab {i} settled as {tab}")
+
+    def consistent():
+        tabs = browser.tabs()
+        assert len(tabs) == len(model), (len(tabs), len(model))
+        for t, want in zip(tabs, model):
+            assert t["engine"] == want["engine"] and t["url"] == want["url"], (t, want)
+            assert not t["dead"], t
+            assert (t["id"] is None) == (t["engine"] == "gecko"), t
+        assert sum(1 for t in tabs if t["selected"]) == 1, tabs
+        ids = {t["id"]: t["engine"] for t in tabs if t["engine"] != "gecko"}
+        assert len(ids) == sum(1 for t in tabs if t["engine"] != "gecko"), f"engine tab ids repeat: {tabs}"
+        host = browser.host()
+        assert {t["id"]: t["engine"] for t in host["tabs"]} == ids, (host["tabs"], ids)
+        for name in engines[1:]:
+            state = host["engines"][name]
+            assert state["failure"] is None and state["pending"] == 0, (name, state)
+
+    def step(name):
+        if name == "open":
+            n, url = page()
+            tab = {"engine": rng.choice(engines), "n": n, "url": url}
+            history.append(f"open {tab['engine']} n={n}")
+            if tab["engine"] == "gecko":
+                i = m.js("return HybridTest.openTab(arguments[0])", url)
+            else:
+                i = m.js("return HybridTest.openTab(arguments[0], arguments[1])", url, tab["engine"])
+            model.insert(i, tab)
+            loaded(i, 0)
+            return
+        i = rng.randrange(len(model))
+        tab = model[i]
+        if name == "switch":
+            tab["engine"] = rng.choice([e for e in engines if e != tab["engine"]])
+            history.append(f"switch tab {i} to {tab['engine']}")
+            before = loads(tab)
+            m.js("HybridTest.switchEngine(arguments[0], null, arguments[1])", tab["engine"], i)
+            loaded(i, before)
+        elif name == "navigate":
+            tab["n"], tab["url"] = page()
+            history.append(f"navigate tab {i} ({tab['engine']}) to n={tab['n']}")
+            m.js("HybridTest.navigate(arguments[0], arguments[1])", i, tab["url"])
+            loaded(i, 0)
+        elif name == "reload":
+            history.append(f"reload tab {i} ({tab['engine']})")
+            before = loads(tab)
+            m.js("HybridTest.reload(arguments[0])", i)
+            loaded(i, before)
+        elif name == "select":
+            history.append(f"select tab {i}")
+            m.js("HybridTest.selectTab(arguments[0])", i)
+        elif name == "close":
+            history.append(f"close tab {i} ({tab['engine']})")
+            m.js("gBrowser.removeTab(gBrowser.tabs[arguments[0]])", i)
+            del model[i]
+
+    def crash_blink():
+        blink_tabs = [i for i, tab in enumerate(model) if tab["engine"] == "blink"]
+        if not blink_tabs or not blink_state(browser)["pid"]:
+            return False
+        history.append(f"crash blink (tabs {blink_tabs})")
+        before = {i: loads(model[i]) for i in blink_tabs}
+        wait_new_blink(browser, kill_blink(browser))
+        for i in blink_tabs:
+            loaded(i, before[i])
+        return True
+
+    try:
+        # The window's first tab starts on about:blank; give it a page.
+        n, url = page()
+        model.append({"engine": "gecko", "n": n, "url": url})
+        history.append(f"navigate tab 0 (gecko) to n={n}")
+        m.js("HybridTest.navigate(0, arguments[0])", url)
+        loaded(0, 0)
+        eventually(consistent)
+
+        crashed = False
+        for count in range(steps):
+            if not crashed and count >= steps // 2:
+                crashed = crash_blink()  # once, in the second half, when a Blink tab exists
+                if crashed:
+                    eventually(consistent)
+                    continue
+            name = rng.choices(["open", "switch", "navigate", "reload", "select", "close"],
+                               weights=[3, 4, 3, 2, 2, 2])[0]
+            if name == "open" and len(model) >= 6:
+                name = "close"
+            if name == "close" and len(model) == 1:
+                name = "open"
+            step(name)
+            eventually(consistent)
+
+        # A sign-in made in the first tab reaches every other tab's engine.
+        first = model[0]
+        history.append(f"sign in on tab 0 ({first['engine']})")
+        m.js("HybridTest.navigate(0, arguments[0])", site.url("/login?u=stress"))
+        site.wait_for(lambda e: e["path"] == "/" and e["query"] == "" and e["user"] == "stress",
+                      what="signed-in page in the first tab")
+        first["n"], first["url"] = "", site.url("/")
+        time.sleep(2.5)  # an engine reports its cookies to Firefox within about a second
+        for i in range(1, len(model)):
+            history.append(f"reload tab {i} ({model[i]['engine']}) signed in")
+            m.js("HybridTest.reload(arguments[0])", i)
+            loaded(i, 0, user="stress")
+    except AssertionError as e:
+        raise AssertionError(f"seed {seed}, after {len(history)} steps {history}: {e}") from e
+
+
 # ------------------------------------------------- camera and microphone --
 
 @pytest.fixture
