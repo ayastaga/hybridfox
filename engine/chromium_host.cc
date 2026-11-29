@@ -956,14 +956,19 @@ class HostClient : public CefClient,
                               CefRefPtr<CefRequest> request,
                               CefRefPtr<CefResponse> response,
                               URLRequestStatus status, int64_t) override {
-    if (!browser || !request || status == UR_CANCELED) return;
+    if (!browser || !request) return;
     const int http = response ? response->GetStatus() : 0;
     const int error = response ? static_cast<int>(response->GetError()) : 0;
-    if (error == ERR_ABORTED || error == ERR_BLOCKED_BY_CLIENT) return;
     std::string text;
-    if (http >= 400) text = "HTTP " + std::to_string(http);
-    else if (status == UR_FAILED) text = "network error " + std::to_string(error);
-    else return;
+    if (http >= 400) {
+      // Checked before "cancelled": a fetch() whose error response the page
+      // never reads ends as cancelled, with the status already in.
+      text = "HTTP " + std::to_string(http);
+    } else if (status == UR_FAILED && error != ERR_ABORTED && error != ERR_BLOCKED_BY_CLIENT) {
+      text = "network error " + std::to_string(error);
+    } else {
+      return;
+    }
     CefPostTask(TID_UI, base::BindOnce(&EmitProblem, browser->GetIdentifier(),
                                        std::string("request"), text, std::string(),
                                        0, request->GetURL().ToString(), http));
