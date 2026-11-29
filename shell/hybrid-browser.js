@@ -1239,11 +1239,13 @@
         } catch (e) {}
       },
     };
+    // console.error calls. Firefox hands these to listeners on its console
+    // storage (the "console-api-log-event" notification is no longer sent).
     const calls = {
       observe(subject) {
         try {
-          const m = subject.wrappedJSObject;
-          if (!m || m.level !== "error" || !mine(m.innerID)) return;
+          const m = subject?.wrappedJSObject || subject;
+          if (!m || m.level !== "error" || !mine(Number(m.innerID))) return;
           const words = Array.prototype.map.call(m.arguments || [], a => {
             try {
               return String(a);
@@ -1256,11 +1258,20 @@
       },
     };
     Services.console.registerListener(errors);
-    Services.obs.addObserver(calls, "console-api-log-event");
+    const onCall = message => calls.observe(message);
+    let storage = null;
+    try {
+      storage = Cc["@mozilla.org/consoleAPI-storage;1"].getService(Ci.nsIConsoleAPIStorage);
+      storage.addLogEventListener(onCall, Cc["@mozilla.org/systemprincipal;1"].createInstance(Ci.nsIPrincipal));
+    } catch (e) {
+      storage = null;
+      Services.obs.addObserver(calls, "console-api-log-event"); // older Firefox
+    }
     addEventListener("unload", () => {
       try {
         Services.console.unregisterListener(errors);
-        Services.obs.removeObserver(calls, "console-api-log-event");
+        if (storage) storage.removeLogEventListener(onCall);
+        else Services.obs.removeObserver(calls, "console-api-log-event");
       } catch (e) {}
     });
   };
