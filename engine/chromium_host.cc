@@ -954,6 +954,25 @@ class HostClient : public CefClient,
     return this;
   }
 
+  // IO thread. An error status, reported as soon as the answer's headers
+  // are in. Waiting for the request to complete isn't enough: a fetch()
+  // whose answer the page never reads stays open until its Response is
+  // garbage-collected, which may be never while the page is shown.
+  // (EmitProblem keeps one entry per address, so OnResourceLoadComplete
+  // reporting it again does no harm.)
+  bool OnResourceResponse(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>,
+                          CefRefPtr<CefRequest> request,
+                          CefRefPtr<CefResponse> response) override {
+    const int http = response ? response->GetStatus() : 0;
+    if (browser && request && http >= 400) {
+      CefPostTask(TID_UI, base::BindOnce(&EmitProblem, browser->GetIdentifier(),
+                                         std::string("request"),
+                                         "HTTP " + std::to_string(http), std::string(),
+                                         0, request->GetURL().ToString(), http));
+    }
+    return false;
+  }
+
   // IO thread. A request that failed, or was answered with an error status.
   // Cancelled ones aren't problems: that is the user stopping a load, or a
   // request Firefox's protections blocked (counted as "blocked" already).
