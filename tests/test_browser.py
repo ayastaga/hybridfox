@@ -445,15 +445,20 @@ def test_engine_zoom_uses_firefox_steps(browser, site):
     assert browser.m.js("return HybridTest.engineButton().label") == "Blink · no sandbox"
 
 
-def test_engine_button_says_sandbox_is_off(browser, site):
+@pytest.mark.parametrize("engine", ["blink", "webkit"])
+def test_engine_button_says_sandbox_is_off(browser, site, engine):
     """The launcher's warning about Chromium's sandbox only reaches a
     terminal; the engine button repeats what the engine itself reported.
-    (browserlib.py starts the browser with HYBRID_NO_SANDBOX=1.)"""
-    i = browser.m.js("return HybridTest.openTab(arguments[0], 'blink')", site.url("/"))
-    browser.wait_tab(i, lambda t: t["engine"] == "blink" and not t["loading"], what="Blink tab")
-    assert blink_state(browser)["sandbox"] is False
+    (browserlib.py starts the browser with HYBRID_NO_SANDBOX=1 and
+    HYBRID_WEBKIT_SANDBOX=0.)"""
+    if engine == "webkit":
+        needs_webkit()
+    i = browser.m.js("return HybridTest.openTab(arguments[0], arguments[1])", site.url("/"), engine)
+    browser.wait_tab(i, lambda t: t["engine"] == engine and not t["loading"], what=f"{engine} tab")
+    assert browser.host()["engines"][engine]["sandbox"] is False
     button = browser.m.js("return HybridTest.engineButton()")
-    assert button["label"] == "Blink · no sandbox", button
+    label = {"blink": "Blink", "webkit": "WebKit"}[engine]
+    assert button["label"] == f"{label} · no sandbox", button
     assert "sandbox is off" in button["tooltip"], button
     # A Gecko tab's button doesn't mention it.
     browser.m.js("HybridTest.openTab(arguments[0])", site.url("/"))
@@ -503,7 +508,9 @@ def test_first_unsandboxed_tab_asks_once(asking_browser, site):
     assert b.tab(i)["engine"] == "gecko"
     assert not [e for e in site.log() if e["engine"] == "blink"], "Blink loaded the page before the user agreed"
     assert b.host()["engines"]["blink"]["noSandboxAccepted"] is False
-    b.m.js("HybridTest.openAnyway('blink')")
+    buttons = b.m.js("return HybridTest.barButtons(arguments[0], 'hybrid-no-sandbox-blink')", i)
+    assert buttons["labels"] == ["Open Anyway"], buttons
+    assert b.m.js("return HybridTest.clickBarButton(arguments[0], 'hybrid-no-sandbox-blink', 'Open Anyway')", i)
     b.wait_tab(i, lambda t: t["engine"] == "blink" and not t["loading"], what="tab moved to Blink")
     site.wait_for(lambda e: e["engine"] == "blink" and e["query"] == "n=1", what="Blink loading the page")
     assert not b.m.js("return HybridTest.noSandboxBars()")
@@ -559,6 +566,159 @@ def test_engine_visits_go_to_firefox_history(browser, site):
 
 # ------------------------------------------------------------------ stress --
 
+def eventually(check, timeout=15):
+    """Retry |check| until it stops raising AssertionError."""
+    deadline = time.time() + timeout
+    while True:
+        try:
+            return check()
+        except AssertionError:
+            if time.time() > deadline:
+                raise
+            time.sleep(0.2)
+
+
+def engines_built():
+    return ["gecko", "blink"] + (["webkit"] if os.access(HOSTS["webkit"], os.X_OK) else [])
+
+
+# Runs a burst of operations in one script, so they start in the same tick
+# and overlap. Tabs are named by their position when the burst starts (T),
+# looked up again for each operation, since an open can shift positions.
+BURST = """
+const T = [...gBrowser.tabs];
+const at = k => gBrowser.tabs.indexOf(T[k]);
+const errors = [];
+for (const op of arguments[0]) {
+  try {
+    if (op.op === "switch") HybridTest.switchEngine(op.engine, null, at(op.k));
+    else if (op.op === "navigate") HybridTest.navigate(at(op.k), op.url);
+    else if (op.op === "reload") HybridTest.reload(at(op.k));
+    else if (op.op === "select") HybridTest.selectTab(at(op.k));
+    else if (op.op === "open") HybridTest.openTab(op.url, op.engine === "gecko" ? null : op.engine);
+    else if (op.op === "close") gBrowser.removeTab(T[op.k]);
+  } catch (e) {
+    errors.push(op.op + ": " + e);
+  }
+}
+return errors;
+"""
+
+
+def test_overlapping_tab_operations_leave_the_browser_whole(browser, site):
+    """Fires 3 to 5 tab operations at once (switch engine, navigate,
+    reload, select, open, close), waits for the browser to settle, and
+    checks it is still whole: the right number of tabs, engine tab ids
+    unique and exactly the ones HybridHost tracks, nothing dead, failed or
+    stuck in a queue, one tab selected, and only its engine view shown.
+    Every fifth round, and at the end, each tab must still load a page in
+    the engine it says it is on.
+
+    Which engine or address a tab ends on isn't checked: a switch asked for
+    while another is under way on the tab is dropped on purpose, and a
+    navigation fired mid-switch may be lost. The sequence comes from
+    HYBRID_STRESS_SEED (default 1); HYBRID_RACE_ROUNDS (default 15) sets its
+    length. A failure names the seed and every burst so far."""
+    import random
+    seed = int(os.environ.get("HYBRID_STRESS_SEED", "1"))
+    rounds = int(os.environ.get("HYBRID_RACE_ROUNDS", "15"))
+    rng = random.Random(seed)
+    engines = engines_built()
+    m = browser.m
+    numbers = iter(range(1, 10 ** 6))
+    bursts = []
+
+    def page():
+        return site.url(f"/?n={next(numbers)}")
+
+    def snapshot():
+        return [(t["engine"], t["id"], t["url"], t["loading"], t["selected"], t["visible"], t["dead"])
+                for t in browser.tabs()]
+
+    def settle():
+        def quiet():
+            first = snapshot()
+            time.sleep(0.5)
+            second = snapshot()
+            assert first == second, "tabs still changing"
+            assert not any(t[3] for t in second), f"a tab is still loading: {second}"
+            for name in engines[1:]:
+                assert browser.host()["engines"][name]["pending"] == 0, f"{name} has queued commands"
+        eventually(quiet, timeout=45)
+
+    def whole(expected_count):
+        tabs = browser.tabs()
+        assert len(tabs) == expected_count, (len(tabs), expected_count)
+        assert sum(1 for t in tabs if t["selected"]) == 1, tabs
+        engine_tabs = [t for t in tabs if t["engine"] != "gecko"]
+        ids = {t["id"]: t["engine"] for t in engine_tabs}
+        assert len(ids) == len(engine_tabs), f"engine tab ids repeat: {tabs}"
+        assert all(t["id"] is None for t in tabs if t["engine"] == "gecko"), tabs
+        host = browser.host()
+        assert {t["id"]: t["engine"] for t in host["tabs"]} == ids, (host["tabs"], ids)
+        for name in engines[1:]:
+            state = host["engines"][name]
+            assert state["failure"] is None and state["pending"] == 0, (name, state)
+        for t in tabs:
+            assert not t["dead"], t
+            if t["engine"] != "gecko":
+                assert t["visible"] == t["selected"], f"engine view shown for the wrong tab: {t}"
+
+    def alive():
+        for i, t in enumerate(browser.tabs()):
+            url = page()
+            m.js("HybridTest.navigate(arguments[0], arguments[1])", i, url)
+            query = url.split("?", 1)[1]
+            site.wait_for(lambda e: e["path"] == "/" and e["query"] == query and e["engine"] == t["engine"],
+                          what=f"tab {i} loading a page in {t['engine']}")
+            browser.wait_tab(i, lambda now: now["url"] == url and not now["loading"], what=f"tab {i} settled")
+
+    try:
+        # Four settled tabs on mixed engines (the first is the window's own).
+        m.js("HybridTest.navigate(0, arguments[0])", page())
+        for engine in [rng.choice(engines) for _ in range(3)]:
+            m.js("return HybridTest.openTab(arguments[0], arguments[1])", page(),
+                 None if engine == "gecko" else engine)
+        settle()
+        count = 4
+        whole(count)
+
+        for r in range(rounds):
+            ops = []
+            opened = 0
+            for _ in range(rng.randint(3, 5)):
+                name = rng.choices(["switch", "navigate", "reload", "select", "open"], weights=[5, 3, 2, 2, 2])[0]
+                if name == "open" and count + opened >= 6:
+                    name = "switch"
+                k = rng.randrange(count)  # a tab that existed when the burst started
+                if name == "switch":
+                    ops.append({"op": "switch", "k": k, "engine": rng.choice(engines)})
+                elif name == "navigate":
+                    ops.append({"op": "navigate", "k": k, "url": page()})
+                elif name in ("reload", "select"):
+                    ops.append({"op": name, "k": k})
+                else:
+                    ops.append({"op": "open", "url": page(), "engine": rng.choice(engines)})
+                    opened += 1
+            closed = 0
+            if count + opened > 2 and rng.random() < 0.4:
+                ops.append({"op": "close", "k": rng.randrange(count)})  # last, so earlier ops see it
+                closed = 1
+            bursts.append(ops)
+            errors = m.js(BURST, ops)
+            assert not errors, errors
+            count += opened - closed
+            settle()
+            whole(count)
+            if (r + 1) % 5 == 0:
+                alive()
+                settle()
+        alive()
+    except AssertionError as e:
+        raise AssertionError(f"seed {seed}, bursts {bursts}: {e}") from e
+
+
+
 def test_random_tab_operations_keep_the_browser_consistent(browser, site):
     """Opens, closes, selects, navigates, reloads and switches the engine of
     tabs at random, and crashes Blink once along the way. After every step
@@ -592,16 +752,6 @@ def test_random_tab_operations_keep_the_browser_consistent(browser, site):
         return sum(1 for e in site.log()
                    if e["path"] == "/" and e["query"] == f"n={tab['n']}" and e["engine"] == tab["engine"]
                    and (user is None or e["user"] == user))
-
-    def eventually(check, timeout=15):
-        deadline = time.time() + timeout
-        while True:
-            try:
-                return check()
-            except AssertionError:
-                if time.time() > deadline:
-                    raise
-                time.sleep(0.2)
 
     def loaded(i, before, user=None):
         """Tab i asked for its page again (more often than |before|) and
@@ -731,7 +881,8 @@ def media_browser(request, tmp_path, site):
         if not os.access(path, os.X_OK):
             pytest.skip(f"not built: {path}")
     b = Browser(tmp_path, request.node.name,
-                env={"HYBRID_CHROMIUM_FLAGS": "--disable-gpu --use-fake-device-for-media-stream"})
+                env={"HYBRID_CHROMIUM_FLAGS": "--disable-gpu --use-fake-device-for-media-stream",
+                     "HYBRID_WEBKIT_MOCK_CAPTURE": "1"})
     site.reset()
     yield b
     b.quit()
@@ -750,13 +901,16 @@ def camera_bar(b, i):
     return t["permissionBars"][0]
 
 
-def test_camera_request_asks_in_a_bar(media_browser, site):
-    """A Blink page asking for the camera gets nothing until the bar on its
-    tab is answered. "Allow" holds for the visit (a reload isn't asked
-    again) and isn't saved in Firefox; the engine button says the camera
-    is on."""
+@pytest.mark.parametrize("engine", ["blink", "webkit"])
+def test_camera_request_asks_in_a_bar(media_browser, site, engine):
+    """A page in an engine tab asking for the camera gets nothing until the
+    bar on its tab is answered. "Allow" holds for the visit (a reload isn't
+    asked again) and isn't saved in Firefox; the engine button says the
+    camera is on."""
+    if engine == "webkit":
+        needs_webkit()
     b = media_browser
-    i = b.m.js("return HybridTest.openTab(arguments[0], 'blink')", site.url("/media?want=camera"))
+    i = b.m.js("return HybridTest.openTab(arguments[0], arguments[1])", site.url("/media?want=camera"), engine)
     bar = camera_bar(b, i)
     assert bar["kinds"] == ["camera"] and bar["origin"] == site.base, bar
     assert not [e for e in site.log() if e["path"] == "/_report"], "the page got an answer before the bar did"
@@ -770,6 +924,37 @@ def test_camera_request_asks_in_a_bar(media_browser, site):
     b.m.js("HybridTest.reload(arguments[0])", i)
     assert site.report("media") == "granted"
     assert not b.tab(i)["permissionBars"]
+
+
+def test_camera_bar_buttons_work(media_browser, site):
+    """The bar's own buttons, clicked as a person would, not the test hook."""
+    b = media_browser
+    i = b.m.js("return HybridTest.openTab(arguments[0], 'blink')", site.url("/media?want=camera"))
+    bar = camera_bar(b, i)
+    buttons = b.m.js("return HybridTest.barButtons(arguments[0], arguments[1])", i, bar["value"])
+    assert buttons["labels"] == ["Allow", "Always Allow", "Block"], buttons
+    assert b.m.js("return HybridTest.clickBarButton(arguments[0], arguments[1], 'Allow')", i, bar["value"])
+    assert site.report("media") == "granted"
+    b.wait_tab(i, lambda t: not t["permissionBars"], what="bar gone")
+    assert b.m.js("return HybridTest.barButtons(arguments[0], arguments[1])", i, bar["value"]) is None
+
+
+def test_private_window_camera_bar_never_saves(media_browser, site):
+    """A private window's bar has no "Always Allow", and allowing saves
+    nothing in Firefox."""
+    b = media_browser
+    b.m.js(OPEN_PRIVATE)
+    b.m.wait(IN_PRIVATE + "return P.HybridTest && P.HybridTest.isPrivate", what="private window layer")
+    i = b.m.js(IN_PRIVATE + "return P.HybridTest.openTab(arguments[0], 'blink')", site.url("/media?want=camera"))
+    bar = b.m.wait(IN_PRIVATE + """const t = P.HybridTest.tabs()[arguments[0]];
+                                   return t && t.permissionBars.length && t.permissionBars[0].shown
+                                     && t.permissionBars[0]""", i, what="camera bar in the private window")
+    buttons = b.m.js(IN_PRIVATE + "return P.HybridTest.barButtons(arguments[0], arguments[1])", i, bar["value"])
+    assert buttons["labels"] == ["Allow", "Block"], buttons
+    assert b.m.js(IN_PRIVATE + "return P.HybridTest.clickBarButton(arguments[0], arguments[1], 'Allow')",
+                  i, bar["value"])
+    assert site.report("media") == "granted"
+    assert b.m.js(GET_CAMERA_PERMISSION, site.base) is False
 
 
 def test_camera_block_refuses_once(media_browser, site):

@@ -76,7 +76,7 @@ More in [docs/details.md](docs/details.md).
 - Google blocks sign-in inside embedded Chromium; sign in on a Gecko tab first
 - No location, notifications or screen sharing in Blink and WebKit tabs (camera and microphone do work)
 
-Full list in [docs/details.md](docs/details.md).
+Full list in [docs/details.md](docs/details.md), and what each engine gets, side by side, in [its table](docs/details.md#what-each-engine-gets).
 
 ## Acknowledgements
 

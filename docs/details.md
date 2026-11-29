@@ -286,17 +286,37 @@ While a page is using a device the engine button says so ("Blink · camera
 on").
 *Tests:* `test_camera_and_microphone_ask_firefox`,
 `test_refused_camera_request_reaches_the_page` (both engines),
-`test_camera_request_asks_in_a_bar`, `test_camera_block_refuses_once`,
-`test_camera_always_allow_is_saved_in_firefox`,
+`test_camera_request_asks_in_a_bar` (both engines),
+`test_camera_bar_buttons_work`, `test_private_window_camera_bar_never_saves`,
+`test_camera_block_refuses_once`, `test_camera_always_allow_is_saved_in_firefox`,
 `test_firefox_camera_block_applies_to_engine_tabs` (Blink). The tests use
-made-up devices and answer the bar through the test hook. Untested: a real
-camera or microphone, clicking the bar's buttons, the bar in WebKit tabs
-and in private windows, and the mark on the tab itself.
+made-up devices. Untested: a real camera or microphone, and the mark on the
+tab itself.
 
 **Other permissions are refused.** Location, notifications and screen
 sharing aren't asked about: a page in an engine tab is told "no" straight
 away.
 *Test:* `test_device_permissions_are_not_granted` (both engines).
+
+### What each engine gets
+
+What the sections above say, side by side. "Untested" means it is built
+but no test covers it for that engine.
+
+| | Gecko | Blink | WebKit |
+| --- | --- | --- | --- |
+| Shared sign-ins (cookies) | Firefox's own jar | yes | yes |
+| Its cookie changes reach Firefox | (is Firefox) | within about 1 s (poll) | at once (WebKit's signal) |
+| Visits in Firefox's history | yes | yes | untested |
+| Safe Browsing | yes | yes | page loads only |
+| Tracking protection | yes | yes | no |
+| Extension request filtering | yes | partly ([measured](extension-bridge.md)) | no |
+| Private windows | yes | yes | yes |
+| Separate sign-ins per site | (the shared jar) | yes | yes |
+| Camera and microphone | Firefox's prompt | bar on the tab | bar on the tab |
+| Location, notifications, screen sharing | Firefox's prompt | refused | refused |
+| Crash recovery | (Firefox's) | yes | untested |
+| Sandbox | Firefox's own | needs user namespaces or the setuid helper | where bubblewrap works |
 
 Inside an engine tab, the address bar, bookmarks, search, back, forward and
 reload (including F5 and Ctrl+R) act on the engine's page. Ctrl+T, Ctrl+W,
@@ -464,6 +484,14 @@ Every run of the suite (CI on each push, Ubuntu 24.04 x86_64; and Ubuntu
   then that a sign-in reaches every tab. Steps run one after another, so it
   doesn't cover operations that overlap. `HYBRID_STRESS_SEED` and
   `HYBRID_STRESS_STEPS` choose another sequence.
+- **Overlapping operations** (`test_overlapping_tab_operations_leave_the_browser_whole`):
+  15 bursts of 3 to 5 tab operations started at once, checking after each
+  that the browser is still whole (tab count, engine tab ids unique and
+  tracked, nothing dead, failed or queued, only the selected tab's engine
+  view shown) and, every fifth burst, that each tab still loads pages in its
+  engine. It doesn't check which engine or address a tab ends on: an
+  overlapping switch is dropped on purpose. `HYBRID_STRESS_SEED` and
+  `HYBRID_RACE_ROUNDS` choose another sequence.
 - **Downloads** (`tests/test_deps.py`): checksums enforced, pins respected.
 - **Past mistakes** (`tests/test_repo.py`), such as the engine's library
   search path.

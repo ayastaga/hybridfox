@@ -700,6 +700,9 @@
       const h = await leaveEngine(tab);
       if (!h) return;
       url = url || h.url;
+      // Closed while the old engine handed over its cookies: opening now
+      // would give a dead tab an engine view and an id nothing releases.
+      if (tab.closing || !tab.linkedBrowser) return;
     }
     openInEngine(tab, engine, url);
   }
@@ -1519,6 +1522,16 @@
   // For tests/test_browser.py, driven through Marionette. Only present when
   // the browser was started with HYBRID_TEST set; nothing else uses it.
   if (env.get("HYBRID_TEST")) {
+    const barButtonsOf = bar => {
+      const roots = [bar.buttonContainer, bar, bar.shadowRoot].filter(Boolean);
+      for (const root of roots) {
+        const found = [...root.querySelectorAll("button, moz-button")].filter(b => !b.classList.contains("close-icon"));
+        const labelled = found.filter(b => buttonLabel(b) && !/^close$/i.test(buttonLabel(b)));
+        if (labelled.length) return labelled;
+      }
+      return [];
+    };
+    const buttonLabel = b => (b.label || b.getAttribute("label") || b.textContent || "").trim();
     const tabIndex = tab => gBrowser.tabs.indexOf(tab);
     const tabAt = i => (i === undefined || i === null ? gBrowser.selectedTab : gBrowser.tabs[i]);
     window.HybridTest = {
@@ -1550,6 +1563,7 @@
             title: h ? h.title : tab.label,
             loading: h ? h.loading : tab.hasAttribute("busy"),
             dead: tab.hasAttribute("hybrid-dead"),
+            visible: h?.visible ?? null, // the engine's view is shown
             blocked: h?.blocked ?? 0,
             blockedLog: h?.blockedLog ?? [],
             media: h?.media ?? null,
@@ -1585,6 +1599,23 @@
         }));
       },
       openAnyway: engine => openAnyway(engine),
+      // The buttons of the bar |value| on a tab, as a person sees them:
+      // {labels}, plus the bar's markup when none are found (Firefox's
+      // notification markup changes between versions).
+      barButtons(index, value) {
+        const bar = gBrowser.getNotificationBox(tabAt(index).linkedBrowser).getNotificationWithValue(value);
+        if (!bar) return null;
+        const labels = barButtonsOf(bar).map(buttonLabel);
+        return { labels, html: labels.length ? null : bar.outerHTML + (bar.shadowRoot?.innerHTML ?? "") };
+      },
+      // Click the button labelled |label| on the bar |value|.
+      clickBarButton(index, value, label) {
+        const bar = gBrowser.getNotificationBox(tabAt(index).linkedBrowser).getNotificationWithValue(value);
+        const button = bar && barButtonsOf(bar).find(b => buttonLabel(b) === label);
+        if (!button) return false;
+        button.click();
+        return true;
+      },
       answerPermission(index, value, allow, remember) {
         const entry = tabAt(index)._hybrid?.permissionBars.get(value);
         if (!entry) return false;
