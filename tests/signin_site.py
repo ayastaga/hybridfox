@@ -25,6 +25,9 @@ Fixture pages used by the tests:
   /media?want=KIND  asks for the camera, the microphone or both (KIND:
                     camera, microphone, both), keeps what it gets and
                     reports granted, refused:ErrorName or unavailable
+  /problems         a page with an uncaught error, a console.error and two
+                    requests that fail (404): /missing.png, /missing.json
+  /problems-markup  a page whose uncaught error's message is HTML markup
   /by-engine        redirects to /?e=ENGINE, a different page per engine
   /red              a red 100x100 square on white (for zoom tests)
   /third-party?via=HOST   loads an image from HOST (another origin)
@@ -221,6 +224,19 @@ Promise.all([
   fetch('/_report?permissions=' + encodeURIComponent(JSON.stringify(out)));
 });
 </script>""")
+        if u.path == "/problems":
+            return self.send("""<!doctype html><title>Problems</title>
+<body style="font:22px sans-serif;margin:30px"><h1>Problems</h1>
+<img src="/missing.png" alt="">
+<script>
+console.error('boom-console');
+fetch('/missing.json').catch(() => {});
+</script>
+<script>throw new Error('boom-uncaught');</script>""")
+        if u.path == "/problems-markup":
+            return self.send("""<!doctype html><title>Problems markup</title>
+<body><h1>Markup</h1>
+<script>throw new Error('<img src=x onerror=alert(1)>');</script>""")
         if u.path == "/by-engine":
             self.send_response(302)
             self.send_header("Location", "/?e=" + engine_of(self.headers.get("User-Agent", "")))

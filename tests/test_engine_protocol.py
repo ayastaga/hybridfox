@@ -303,6 +303,59 @@ def test_refused_camera_request_reaches_the_page(engine, start_host, site):
     assert not [e for e in h.events if e.get("event") == "media" and (e["camera"] or e["microphone"])]
 
 
+# ------------------------------------------------------------ page problems --
+
+def problems(h, tab=1):
+    return [e for e in h.events if e.get("event") == "problem" and e.get("id") == tab]
+
+
+def test_page_errors_and_failed_requests_are_reported(engine, start_host, site):
+    """The host reports what went wrong on a page: errors nobody caught and
+    console.error calls (kind "error"), and requests that failed or came
+    back with an error status (kind "request")."""
+    h = start_host(engine)
+    h.create(1, site.url("/problems"))
+
+    def has(kind, **want):
+        def check():
+            found = [p for p in problems(h) if p["kind"] == kind and all(
+                (v in p.get(k, "")) if isinstance(v, str) else p.get(k) == v for k, v in want.items())]
+            assert found, f"no {kind} problem with {want}: {problems(h)}"
+            return found[0]
+        deadline = time.time() + 15
+        while True:
+            try:
+                return check()
+            except AssertionError:
+                if time.time() > deadline:
+                    raise
+                time.sleep(0.2)
+
+    has("error", text="boom-uncaught")
+    has("error", text="boom-console")
+    has("request", url="/missing.png", status=404)
+    has("request", url="/missing.json", status=404)
+    print(f"{engine} problems: {problems(h)}")  # shown with pytest -rP
+
+
+def test_clean_page_reports_no_problems(engine, start_host, site):
+    h = start_host(engine)
+    h.create(1, site.url("/red"))
+    time.sleep(1.5)
+    assert not problems(h), problems(h)
+
+
+def test_requests_firefox_blocked_are_not_problems(blink, start_host, site):
+    """A request Firefox's protections refused is counted as blocked, not
+    as something wrong with the page."""
+    h = start_host(blink)
+    h.on_classify = lambda ev: {"reason": "tracking"} if "pixel.svg" in ev["url"] else {}
+    h.create(1, site.url(f"/third-party?via={site.other}"))
+    h.wait_event("blocked", id=1)
+    time.sleep(1)
+    assert not [p for p in problems(h) if "pixel.svg" in p.get("url", "")], problems(h)
+
+
 def test_private_end_discards_private_profile(engine, start_host, site):
     h = start_host(engine)
     secret = {**ALICE, "value": "incognito"}

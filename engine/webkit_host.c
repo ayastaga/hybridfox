@@ -551,6 +551,7 @@ typedef struct {
   GtkWidget *plug;
   WebKitWebView *view;
   double zoom; /* user zoom factor (Firefox's steps) */
+  int problems; /* "problem" events sent for the current page load */
 } Tab;
 
 static GHashTable *tabs; /* id -> Tab* */
@@ -755,6 +756,110 @@ static void on_uri(WebKitWebView *v, GParamSpec *p, gpointer u) {
   emit(b);
 }
 
+/* -------------------------------------------------------- page problems -- */
+/* What went wrong on a tab's page, for the shell's per-engine comparison:
+ * uncaught errors (kind "error") and failed requests (kind "request"). Text
+ * and addresses come from the page: capped here, and treated as plain text
+ * by the shell. */
+
+#define MAX_PROBLEMS_PER_LOAD 200
+#define MAX_PROBLEM_TEXT 1000
+
+static void add_clipped(JsonBuilder *b, const char *k, const char *v) {
+  char *cut = g_strndup(v ? v : "", MAX_PROBLEM_TEXT);
+  char *valid = g_utf8_make_valid(cut, -1); /* the cut may have split a character */
+  add_str(b, k, valid);
+  g_free(valid);
+  g_free(cut);
+}
+
+static void emit_problem(int tab_id, const char *kind, const char *text, const char *source, int line,
+                         const char *url, int status) {
+  Tab *t = g_hash_table_lookup(tabs, GINT_TO_POINTER(tab_id));
+  if (!t || ++t->problems > MAX_PROBLEMS_PER_LOAD) return;
+  JsonBuilder *b = event("problem", t->id);
+  add_str(b, "kind", kind);
+  add_clipped(b, "text", text);
+  if (source && *source) add_clipped(b, "source", source);
+  if (line > 0) add_int(b, "line", line);
+  if (url && *url) add_clipped(b, "url", url);
+  if (status > 0) add_int(b, "status", status);
+  emit(b);
+}
+
+/* WebKitGTK has no signal for a page's errors, so a script injected into
+ * each page reports them: uncaught errors, unhandled rejections and
+ * console.error, as a JSON string {text, source, line}. A page can post to
+ * the same handler itself; that only lets it misreport its own errors. */
+static const char PROBLEM_SCRIPT[] =
+    "(function(){"
+    "var post=function(o){try{window.webkit.messageHandlers.hybrid.postMessage(JSON.stringify(o));}catch(e){}};"
+    "window.addEventListener('error',function(e){"
+    "if(e&&e.message)post({text:String(e.message),source:String(e.filename||''),line:e.lineno|0});},true);"
+    "window.addEventListener('unhandledrejection',function(e){var r=e.reason;"
+    "post({text:'Unhandled rejection: '+String(r&&r.message||r)});});"
+    "var ce=console.error;console.error=function(){"
+    "try{post({text:Array.prototype.map.call(arguments,String).join(' ')});}catch(e){}"
+    "return ce.apply(console,arguments);};"
+    "})();";
+
+static void on_problem_message(WebKitUserContentManager *m, WebKitJavascriptResult *result, gpointer tab_id) {
+  JSCValue *value = webkit_javascript_result_get_js_value(result);
+  if (!jsc_value_is_string(value)) return;
+  char *text = jsc_value_to_string(value);
+  JsonParser *p = json_parser_new();
+  if (json_parser_load_from_data(p, text, -1, NULL) && JSON_NODE_HOLDS_OBJECT(json_parser_get_root(p))) {
+    JsonObject *o = json_node_get_object(json_parser_get_root(p));
+    JsonNode *t = json_object_get_member(o, "text");
+    JsonNode *s = json_object_get_member(o, "source");
+    JsonNode *l = json_object_get_member(o, "line");
+    if (t && json_node_get_value_type(t) == G_TYPE_STRING) {
+      emit_problem(GPOINTER_TO_INT(tab_id), "error", json_node_get_string(t),
+                   s && json_node_get_value_type(s) == G_TYPE_STRING ? json_node_get_string(s) : "",
+                   l && json_node_get_value_type(l) == G_TYPE_INT64 ? (int)json_node_get_int(l) : 0, "", 0);
+    }
+  }
+  g_object_unref(p);
+  g_free(text);
+}
+
+/* One manager per tab, so a message says which tab it came from. (A popup
+ * shares its opener's, so its errors are reported for the opener.) */
+static WebKitUserContentManager *new_problem_watcher(int tab_id) {
+  WebKitUserContentManager *m = webkit_user_content_manager_new();
+  WebKitUserScript *script = webkit_user_script_new(PROBLEM_SCRIPT, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+                                                    WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
+  webkit_user_content_manager_add_script(m, script);
+  webkit_user_script_unref(script);
+  g_signal_connect(m, "script-message-received::hybrid", G_CALLBACK(on_problem_message), GINT_TO_POINTER(tab_id));
+  webkit_user_content_manager_register_script_message_handler(m, "hybrid");
+  return m;
+}
+
+/* Requests: every resource a page loads, the page itself included. */
+static void on_resource_failed(WebKitWebResource *r, GError *err, gpointer tab_id) {
+  /* Cancelled: the user stopped the load, or it was replaced by another. */
+  if (g_error_matches(err, WEBKIT_NETWORK_ERROR, WEBKIT_NETWORK_ERROR_CANCELLED)) return;
+  emit_problem(GPOINTER_TO_INT(tab_id), "request", err && err->message ? err->message : "failed", "", 0,
+               webkit_web_resource_get_uri(r), 0);
+}
+
+static void on_resource_finished(WebKitWebResource *r, gpointer tab_id) {
+  WebKitURIResponse *response = webkit_web_resource_get_response(r);
+  int status = response ? (int)webkit_uri_response_get_status_code(response) : 0;
+  if (status < 400) return;
+  char *text = g_strdup_printf("HTTP %d", status);
+  emit_problem(GPOINTER_TO_INT(tab_id), "request", text, "", 0, webkit_web_resource_get_uri(r), status);
+  g_free(text);
+}
+
+static void on_resource_started(WebKitWebView *v, WebKitWebResource *r, WebKitURIRequest *req, gpointer u) {
+  Tab *t = tab_for_view(v);
+  if (!t) return;
+  g_signal_connect(r, "failed", G_CALLBACK(on_resource_failed), GINT_TO_POINTER(t->id));
+  g_signal_connect(r, "finished", G_CALLBACK(on_resource_finished), GINT_TO_POINTER(t->id));
+}
+
 static void emit_loading(Tab *t, gboolean loading) {
   JsonBuilder *b = event("loading", t->id);
   add_bool(b, "loading", loading);
@@ -766,7 +871,10 @@ static void emit_loading(Tab *t, gboolean loading) {
 static void on_load_changed(WebKitWebView *v, WebKitLoadEvent ev, gpointer u) {
   Tab *t = tab_for_view(v);
   if (!t) return;
-  if (ev == WEBKIT_LOAD_STARTED) emit_loading(t, TRUE);
+  if (ev == WEBKIT_LOAD_STARTED) {
+    t->problems = 0; /* a new page: count afresh */
+    emit_loading(t, TRUE);
+  }
   if (ev == WEBKIT_LOAD_FINISHED) {
     emit_loading(t, FALSE);
     /* WebKitGTK doesn't expose the page's icon URL; use the site's default. */
@@ -937,6 +1045,7 @@ static void wire_view(Tab *t) {
   g_signal_connect(t->view, "load-changed", G_CALLBACK(on_load_changed), NULL);
   g_signal_connect(t->view, "decide-policy", G_CALLBACK(on_decide_policy), NULL);
   g_signal_connect(t->view, "script-dialog", G_CALLBACK(on_script_dialog), NULL);
+  g_signal_connect(t->view, "resource-load-started", G_CALLBACK(on_resource_started), NULL);
   g_signal_connect(t->view, "permission-request", G_CALLBACK(on_permission_request), NULL);
   g_signal_connect(t->view, "notify::camera-capture-state", G_CALLBACK(on_capture_state), NULL);
   g_signal_connect(t->view, "notify::microphone-capture-state", G_CALLBACK(on_capture_state), NULL);
@@ -1184,7 +1293,10 @@ static void handle_line(const char *line) {
         read_rect(c, t);
         t->visible = json_object_get_boolean_member_with_default(c, "visible", TRUE);
         Jar *jar = get_jar(t->jar);
-        t->view = WEBKIT_WEB_VIEW(webkit_web_view_new_with_context(jar->context));
+        WebKitUserContentManager *watcher = new_problem_watcher(id);
+        t->view = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "web-context", jar->context,
+                                               "user-content-manager", watcher, NULL));
+        g_object_unref(watcher);
         g_hash_table_insert(tabs, GINT_TO_POINTER(id), t);
         wire_view(t);
         place_tab(t);

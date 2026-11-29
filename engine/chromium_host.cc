@@ -806,6 +806,41 @@ void CheckTimedOut(int req) {
   ResolveCheckWith(req, v, true);
 }
 
+// ---------------------------------------------------------- page problems --
+// What went wrong on a tab's page, for the shell's per-engine comparison:
+// uncaught errors (kind "error") and failed requests (kind "request").
+// Text and addresses come from the page: capped here, and treated as plain
+// text by the shell.
+
+const int kMaxProblemsPerLoad = 200;
+const size_t kMaxProblemText = 1000;
+std::map<int, int> g_problem_counts;  // tab id -> problems sent this page load
+
+// Cut to the limit without splitting a UTF-8 character.
+std::string Clip(std::string s) {
+  if (s.size() <= kMaxProblemText) return s;
+  s.resize(kMaxProblemText);
+  while (!s.empty() && (static_cast<unsigned char>(s.back()) & 0xC0) == 0x80) s.pop_back();
+  if (!s.empty() && (static_cast<unsigned char>(s.back()) & 0x80)) s.pop_back();
+  return s;
+}
+
+void EmitProblem(int browser_id, std::string kind, std::string text,
+                 std::string source, int line, std::string url, int status) {
+  CEF_REQUIRE_UI_THREAD();
+  auto bt = g_browser_to_tab.find(browser_id);
+  if (bt == g_browser_to_tab.end()) return;
+  if (++g_problem_counts[bt->second] > kMaxProblemsPerLoad) return;
+  auto d = Event("problem", bt->second);
+  d->SetString("kind", kind);
+  d->SetString("text", Clip(std::move(text)));
+  if (!source.empty()) d->SetString("source", Clip(std::move(source)));
+  if (line > 0) d->SetInt("line", line);
+  if (!url.empty()) d->SetString("url", Clip(std::move(url)));
+  if (status > 0) d->SetInt("status", status);
+  Emit(d);
+}
+
 void StartCheck(int browser_id, std::string url, std::string top,
                 std::string kind, int type, CefRefPtr<CefRequest> request,
                 CefRefPtr<CefCallback> callback) {
@@ -912,6 +947,26 @@ class HostClient : public CefClient,
       CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest>, bool,
       bool, const CefString&, bool&) override {
     return this;
+  }
+
+  // IO thread. A request that failed, or was answered with an error status.
+  // Cancelled ones aren't problems: that is the user stopping a load, or a
+  // request Firefox's protections blocked (counted as "blocked" already).
+  void OnResourceLoadComplete(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>,
+                              CefRefPtr<CefRequest> request,
+                              CefRefPtr<CefResponse> response,
+                              URLRequestStatus status, int64_t) override {
+    if (!browser || !request || status == UR_CANCELED) return;
+    const int http = response ? response->GetStatus() : 0;
+    const int error = response ? static_cast<int>(response->GetError()) : 0;
+    if (error == ERR_ABORTED || error == ERR_BLOCKED_BY_CLIENT) return;
+    std::string text;
+    if (http >= 400) text = "HTTP " + std::to_string(http);
+    else if (status == UR_FAILED) text = "network error " + std::to_string(error);
+    else return;
+    CefPostTask(TID_UI, base::BindOnce(&EmitProblem, browser->GetIdentifier(),
+                                       std::string("request"), text, std::string(),
+                                       0, request->GetURL().ToString(), http));
   }
 
   // IO thread. Same-host requests pass straight through; everything else
@@ -1021,6 +1076,19 @@ class HostClient : public CefClient,
   }
 
   // Display
+  // Errors the page logs: uncaught exceptions, unhandled rejections and
+  // console.error. Chromium also logs each failed request here; those are
+  // reported with their status by OnResourceLoadComplete instead.
+  bool OnConsoleMessage(CefRefPtr<CefBrowser> b, cef_log_severity_t level,
+                        const CefString& message, const CefString& source,
+                        int line) override {
+    if (level >= LOGSEVERITY_ERROR && b) {
+      std::string text = message.ToString();
+      if (text.rfind("Failed to load resource", 0) != 0)
+        EmitProblem(b->GetIdentifier(), "error", text, source.ToString(), line, "", 0);
+    }
+    return false;
+  }
   // Whether the page is using the camera or microphone right now, for the
   // shell's indicator.
   void OnMediaAccessChange(CefRefPtr<CefBrowser> b, bool has_video_access,
@@ -1053,6 +1121,7 @@ class HostClient : public CefClient,
   // Load
   void OnLoadingStateChange(CefRefPtr<CefBrowser> b, bool loading, bool back,
                             bool fwd) override {
+    if (loading) g_problem_counts.erase(TabIdFor(b));  // a new page: count afresh
     auto d = Event("loading", TabIdFor(b));
     d->SetBool("loading", loading);
     d->SetBool("canGoBack", back);
@@ -1124,6 +1193,7 @@ class HostClient : public CefClient,
       g_tabs.erase(it);
     }
     if (g_focused_tab == id) g_focused_tab = -1;
+    g_problem_counts.erase(id);
     // Requests the tab was still waiting on: dropped unanswered.
     for (auto mit = g_media_requests.begin(); mit != g_media_requests.end();) {
       if (mit->second.tab == id) mit = g_media_requests.erase(mit);
