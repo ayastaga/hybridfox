@@ -343,8 +343,14 @@ Limits:
 
 - **WebKitGTK is not Safari.** Same engine family, another build on another
   platform: it finds WebKit engine differences, not Safari's own.
-- A link clicked inside a Blink or WebKit page leads with the address the
-  page ended on, after its redirects; the engines report nothing earlier.
+- Only loading a new page leads. A page that changes its own address
+  without loading (single-page sites moving between views, addresses that
+  update while scrolling or playing) doesn't take the others along;
+  following those would reload the page in every other engine each time.
+- A link clicked inside a Blink or WebKit page leads with the first address
+  that load reports, which may be after a redirect.
+- Three engines load every page you visit. In a VM without a GPU, where
+  Chromium and WebKit draw in software, that is slow.
 - Back and forward in the leading tab reach the others as a new visit to
   that address.
 - Scrolling, form input and anything else inside the page isn't mirrored.

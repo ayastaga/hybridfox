@@ -84,7 +84,7 @@
         persist(tab);
         mirrorIdentity(tab);
         refreshSoon(tab);
-        if (moved && !h.ledThisLoad) lead(tab, ev.url);
+        if (moved) leadOncePerLoad(tab, h);
         break;
       case "favicon":
         if (h) setEngineIcon(tab, ev.url);
@@ -108,15 +108,22 @@
         break;
       case "loading":
         if (!h) break;
-        if (ev.loading && !h.loading) {
+        const started = ev.loading && !h.loading;
+        if (started) {
           h.blocked = 0;
           h.blockedLog = [];
           h.problems = [];
+          // redirect() has already led this load, if it asked for it.
+          h.ledThisLoad = !!h.ledPending;
         }
-        if (!ev.loading) recordHistory(h);
-        if (!ev.loading && h.loading) h.ledThisLoad = false;
+        if (!ev.loading) {
+          recordHistory(h);
+          h.loadedUrl = h.url;
+        }
+        h.ledPending = false;
         if (!ev.loading && h.loading) h.loads++;
         h.loading = ev.loading;
+        if (started) leadOncePerLoad(tab, h);
         h.canGoBack = ev.canGoBack;
         h.canGoForward = ev.canGoForward;
         tab.toggleAttribute("busy", ev.loading);
@@ -304,6 +311,7 @@
       // kinds) and the bars still waiting for an answer (value -> entry).
       media: null, allowed: new Map(), permissionBars: new Map(),
       problems: [], // what went wrong on the page (see "page problems")
+      loadedUrl: url, // the address of the page last loaded (see leadOncePerLoad)
     };
   }
 
@@ -919,7 +927,7 @@
     // load's redirects end up (cleared when it finishes), so each engine
     // follows its own redirects.
     if (tab.selected && groupOf(tab)) {
-      h.ledThisLoad = true;
+      h.ledThisLoad = h.ledPending = true;
       lead(tab, url);
     }
   }
@@ -970,10 +978,9 @@
       const tab = gBrowser.getTabForBrowser(browser);
       const h = tab?._hybrid;
       if (!h) {
-        // Gecko tabs lead when a load starts (onStateChange); a page
-        // changing its own address (history.pushState, #anchors) only shows
-        // here.
-        if (tab && (flags & SAME_DOCUMENT)) lead(tab, location.spec);
+        // Gecko tabs lead when a load starts (onStateChange). A page
+        // changing its own address (history.pushState, #anchors) doesn't
+        // lead: see leadOncePerLoad.
         return;
       }
       if (location.spec === "about:blank") {
@@ -1192,7 +1199,26 @@
     // second look for the cache) or report one failure by two routes.
     if (entry.kind === "request" && list.some(q => q.kind === "request" && q.url === entry.url)) return;
     list.push(entry);
-    if (tab.selected) updateChrome();
+    if (tab.selected) updateProblemCount();
+  }
+
+  // A noisy page reports problems by the hundred. The count on the engine
+  // button is refreshed at once for the first, then at most every 250 ms.
+  let problemCountTimer = null;
+  let problemCountDirty = false;
+  function updateProblemCount() {
+    if (problemCountTimer) {
+      problemCountDirty = true;
+      return;
+    }
+    updateChrome();
+    problemCountTimer = window.setTimeout(() => {
+      problemCountTimer = null;
+      if (problemCountDirty) {
+        problemCountDirty = false;
+        updateProblemCount();
+      }
+    }, 250);
   }
 
   // A Gecko tab of this window, from a browsing context anywhere in its page.
@@ -1440,6 +1466,18 @@
     delete tab._compare;
     tab.removeAttribute("hybrid-compare");
     if (group.tabs.size < 2) stopComparing([...group.tabs][0]);
+  }
+
+  // An engine tab's address changed, or it started loading. Lead with it
+  // only when that is a new page being loaded, and only once per load.
+  // Pages change their own address all the time without loading anything
+  // (history.pushState while scrolling or playing, #anchors), and a load
+  // may pass through several addresses; following each of those would
+  // reload the page in every other engine again and again.
+  function leadOncePerLoad(tab, h) {
+    if (h.ledThisLoad || !h.loading || h.url === h.loadedUrl) return;
+    h.ledThisLoad = true;
+    lead(tab, h.url);
   }
 
   // The selected member went to |url|: take the others there.
