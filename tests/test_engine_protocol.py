@@ -37,12 +37,15 @@ def test_start_and_attach(engine, start_host, parent):
 
 def test_ready_reports_sandbox_state(engine, start_host):
     """Each host says whether its engine's sandbox is on, so the browser can
-    show it. The tests start hosts with HYBRID_NO_SANDBOX=1 (hostlib.py)."""
+    show it. The tests start hosts with HYBRID_NO_SANDBOX=1 (hostlib.py),
+    or, with HYBRID_TEST_SANDBOX=1, with Chromium's sandbox on."""
+    from hostlib import SANDBOXED
     h = start_host(engine)
     ready = next(e for e in h.events if e["event"] == "ready")
+    print(f"{engine}: sandbox {ready['sandbox']} (HYBRID_TEST_SANDBOX {'on' if SANDBOXED else 'off'})")
     assert isinstance(ready["sandbox"], bool), ready
     if engine == "blink":
-        assert ready["sandbox"] is False, ready
+        assert ready["sandbox"] is SANDBOXED, ready
 
 
 def descendants(pid):
@@ -446,6 +449,141 @@ def test_quit_exits_cleanly(engine, start_host, site):
     h = start_host(engine)
     h.create(1, site.url("/"))
     assert h.quit() == 0
+
+
+def test_third_party_cookies_are_refused(engine, start_host, site):
+    """A cookie another site sets from inside a page isn't kept: Firefox
+    keeps such cookies apart per site, and an engine that kept one set for
+    all sites would hand them to the mirroring. The Chromium host can be
+    told to allow them (HYBRID_THIRD_PARTY_COOKIES=1), which also shows
+    that the page here really does set one."""
+    def cookies_after_page(env=None):
+        h = start_host(engine, env)
+        h.create(1, site.url(f"/tp-page?via={site.other}"))
+        site.wait_for(lambda e: e["path"] == "/tp-cookie", what="the third-party image")
+        time.sleep(1)  # the response's cookie is stored after the request is logged
+        notes = [e["msg"] for e in h.events if e["event"] == "log" and "third-party" in e["msg"]]
+        names = sorted(c["name"] for c in h.cookies())
+        h.quit()
+        return names, notes
+
+    names, notes = cookies_after_page()
+    print(f"{engine}, as started: cookies {names}; host said {notes}")
+    if engine == "blink":
+        allowed, allowed_notes = cookies_after_page({"HYBRID_THIRD_PARTY_COOKIES": "1"})
+        print(f"{engine}, HYBRID_THIRD_PARTY_COOKIES=1: cookies {allowed}; host said {allowed_notes}")
+        assert "tp" in allowed, ("the page's third-party cookie wasn't kept even when allowed, "
+                                 f"so this test shows nothing: {allowed}")
+        assert "third-party cookies blocked in jar normal" in notes, f"Chromium didn't take the setting: {notes}"
+    assert "tp" not in names, f"a third-party cookie was kept: {names}"
+
+
+# Commands no shell would send. Hosts must drop them and carry on: one that
+# falls over takes every tab of its engine with it.
+UNUSABLE_COMMANDS = [
+    "", " ", "null", "[]", "7", '"quit"', "{", "{}", '{"cmd":7}', '{"cmd":null,"id":1}',
+    '{"cmd":"attach"}', '{"cmd":"attach","win":2}', '{"cmd":"attach","win":2,"marker":""}',
+    '{"cmd":"attach","win":2,"marker":7}',
+    '{"cmd":"cookies-replace","jar":"fuzz","cookies":[null,7,"x",[],{}]}',
+    '{"cmd":"cookies-replace","jar":"fuzz2","cookies":"x"}', '{"cmd":"cookies-replace","jar":"fuzz3"}',
+    '{"cmd":"cookie-set","jar":"fuzz"}', '{"cmd":"cookie-del","jar":"fuzz"}',
+    '{"cmd":"cookie-set","jar":"fuzz","domain":7,"name":[],"expires":"x","sameSite":{}}',
+    '{"cmd":"cookies-flush","jar":"fuzz"}', '{"cmd":"cookies-dump","jar":"fuzz4"}',
+    '{"cmd":"create"}', '{"cmd":"create","win":1}', '{"cmd":"create","id":-5,"win":1,"url":"about:blank"}',
+    '{"cmd":"create","id":"x","win":"y"}', '{"cmd":"create","id":1,"win":1,"url":"about:blank"}',
+    '{"cmd":"navigate","id":999,"url":"http://x.invalid/"}', '{"cmd":"navigate","id":1}',
+    '{"cmd":"navigate","id":1,"url":7}', '{"cmd":"bounds","id":1}', '{"cmd":"bounds","id":1,"x":"a","w":[]}',
+    '{"cmd":"show","id":1,"x":null}', '{"cmd":"zoom","id":1}', '{"cmd":"zoom","id":1,"level":"x"}',
+    '{"cmd":"reload","id":1,"skipCache":"x"}', '{"cmd":"classified"}', '{"cmd":"classified","req":"x"}',
+    '{"cmd":"classified","req":424242,"redirectBody":"!!not base64!!"}',
+    '{"cmd":"dialog-reply"}', '{"cmd":"dialog-reply","req":424242,"ok":"x","text":7}',
+    '{"cmd":"permission-reply"}', '{"cmd":"permission-reply","req":424242}',
+    '{"cmd":"jar-end"}', '{"cmd":"jar-end","jar":"normal"}', '{"cmd":"jar-end","jar":7}',
+    '{"cmd":"separate-clear"}', '{"cmd":"separate-clear","private":"x"}',
+    '{"cmd":"detach"}', '{"cmd":"detach","win":77}', '{"cmd":"unfocus","win":77}', '{"cmd":"unfocus","win":"x"}',
+    '{"cmd":"bridge-mode"}', '{"cmd":"protection-reset","id":[]}', '{"cmd":"nonsense","id":1}',
+    '{"cmd":"focus","id":"1"}', '{"cmd":"hide"}',
+]
+
+# Well-formed commands, for mutated copies: a field dropped, or given a
+# value of another kind. None of these ends the host or closes tab 1, and
+# sizes stay small (a huge view is a different kind of test).
+COMMAND_SHAPES = [
+    {"cmd": "navigate", "id": 1, "url": "about:blank"},
+    {"cmd": "bounds", "id": 1, "x": 0, "y": TOP, "w": W, "h": H - TOP},
+    {"cmd": "show", "id": 1, "x": 0, "y": TOP, "w": W, "h": H - TOP},
+    {"cmd": "hide", "id": 1},
+    {"cmd": "zoom", "id": 1, "level": 1},
+    {"cmd": "reload", "id": 1, "skipCache": False},
+    {"cmd": "stop", "id": 1},
+    {"cmd": "focus", "id": 1},
+    {"cmd": "unfocus", "win": 1},
+    {"cmd": "cookie-set", "jar": "fuzz", "domain": "x.invalid", "path": "/", "name": "n", "value": "v",
+     "secure": False, "httpOnly": False, "session": True, "expires": 0, "sameSite": "lax"},
+    {"cmd": "cookie-del", "jar": "fuzz", "domain": "x.invalid", "path": "/", "name": "n"},
+    {"cmd": "cookies-flush", "jar": "fuzz", "req": 9},
+    {"cmd": "classified", "req": 424242, "reason": "", "cache": False},
+    {"cmd": "dialog-reply", "req": 424242, "ok": True, "text": ""},
+    {"cmd": "permission-reply", "req": 424242, "allow": False},
+    {"cmd": "separate-clear", "private": False},
+    {"cmd": "jar-end", "jar": "site:fuzz"},
+    {"cmd": "detach", "win": 9},
+    {"cmd": "attach", "win": 9, "marker": "no-window-has-this-title"},
+    {"cmd": "bridge-mode", "extensions": True},
+]
+OTHER_KINDS = [None, False, -1, 0, 7, 2.5, "x", [], {}]
+
+
+def test_hosts_survive_unusable_commands(engine, start_host, site):
+    """Sends each host commands with fields missing or of the wrong kind,
+    then checks it is still running, still drives its tab and still exits
+    cleanly. The mutated ones come from a seed: HYBRID_FUZZ_SEED replays a
+    run (the seed is printed)."""
+    import os
+    import random
+    seed = int(os.environ.get("HYBRID_FUZZ_SEED") or random.SystemRandom().randrange(1, 10 ** 9))
+    print(f"fuzz seed: {seed} (HYBRID_FUZZ_SEED={seed} replays this run)")
+    rng = random.Random(seed)
+    h = start_host(engine)
+    h.create(1, site.url("/"))
+    sent = []
+
+    def raw(line):
+        sent.append(line)
+        with h.out_lock:
+            h.log.write("-> (raw) " + line + "\n")
+            h.proc.stdin.write(line + "\n")
+            h.proc.stdin.flush()
+
+    def alive(when):
+        assert h.proc.poll() is None, (f"{engine} host exited with {h.proc.returncode} {when} "
+                                       f"(seed {seed}); last lines sent: {sent[-5:]}")
+
+    for line in UNUSABLE_COMMANDS:
+        raw(line)
+        time.sleep(0.02)
+        alive("after a command it should have dropped")
+    for _ in range(150):
+        cmd = dict(rng.choice(COMMAND_SHAPES))
+        for _ in range(rng.randint(1, 2)):
+            field = rng.choice([k for k in cmd if k != "cmd"] or ["id"])
+            if rng.random() < 0.4:
+                cmd.pop(field, None)
+            else:
+                cmd[field] = rng.choice(OTHER_KINDS)
+        raw(json.dumps(cmd))
+        time.sleep(0.01)
+        alive("after a mutated command")
+    time.sleep(1)
+    alive("a second after the last command")
+    # Still the same host, still doing its job. (A mutated command may have
+    # hidden tab 1 or pointed it elsewhere; neither stops it loading a page.)
+    site.reset()
+    h.send(cmd="navigate", id=1, url=site.url("/?after=fuzz"))
+    site.wait_for(lambda e: e["path"] == "/" and e["query"] == "after=fuzz", what="tab 1 loading a page after it all")
+    code = h.quit()
+    print(f"{engine}: {len(sent)} unusable commands sent; exit code {code}")
+    assert code == 0, f"{engine} host exited with {code} (seed {seed})"
 
 
 # ------------------------------------------------------------- Blink only --

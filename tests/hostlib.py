@@ -24,6 +24,31 @@ HOSTS = {
 
 W, H, TOP = 1000, 700, 80  # stand-in window, and where its "content area" starts
 
+# The hosts run without their engines' sandboxes unless this is set: CI
+# machines and many desktops restrict the user namespaces both need. With
+# HYBRID_TEST_SANDBOX=1 (on a machine that allows them) the hosts are
+# started as the launcher starts them where the sandbox works.
+SANDBOXED = os.environ.get("HYBRID_TEST_SANDBOX") == "1"
+
+
+def host_env(extra=None):
+    """The environment a test starts an engine host with."""
+    env = dict(os.environ)
+    if SANDBOXED:
+        # Chromium's host takes the variable being set at all as "off".
+        env.pop("HYBRID_NO_SANDBOX", None)
+        env.setdefault("HYBRID_WEBKIT_SANDBOX", "auto")
+    else:
+        env["HYBRID_NO_SANDBOX"] = "1"
+        # WebKit's sandbox is off too unless a test (or the caller, for
+        # the whole run: HYBRID_WEBKIT_SANDBOX=auto) asks for it, so the
+        # suite runs the same on machines that can't sandbox, like CI.
+        env.setdefault("HYBRID_WEBKIT_SANDBOX", "0")
+    # Xvfb has no GPU; software rendering keeps pixels deterministic.
+    env.setdefault("HYBRID_CHROMIUM_FLAGS", "--disable-gpu")
+    env.update(extra or {})
+    return env
+
 
 class Parent:
     """A stand-in Firefox window.
@@ -116,17 +141,7 @@ class Host:
         # Camera/microphone requests, which Firefox answers in the browser:
         # return True (allow), False (refuse) or None (leave unanswered).
         self.on_permission = lambda ev: False
-        full_env = {
-            **os.environ,
-            "HYBRID_NO_SANDBOX": "1",
-            # WebKit's sandbox is off too unless a test (or the caller, for
-            # the whole run: HYBRID_WEBKIT_SANDBOX=auto) asks for it, so the
-            # suite runs the same on machines that can't sandbox, like CI.
-            "HYBRID_WEBKIT_SANDBOX": os.environ.get("HYBRID_WEBKIT_SANDBOX", "0"),
-            # Xvfb has no GPU; software rendering keeps pixels deterministic.
-            "HYBRID_CHROMIUM_FLAGS": os.environ.get("HYBRID_CHROMIUM_FLAGS", "--disable-gpu"),
-            **(env or {}),
-        }
+        full_env = host_env(env)
         self.log = open(log_path, "w")
         self.proc = subprocess.Popen(
             [HOSTS[engine]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,

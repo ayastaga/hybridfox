@@ -48,6 +48,7 @@
 #include "include/cef_jsdialog_handler.h"
 #include "include/cef_parser.h"
 #include "include/cef_request_context.h"
+#include "include/cef_request_context_handler.h"
 #include "include/cef_request_handler.h"
 #include "include/cef_resource_request_handler.h"
 #include "include/cef_parser.h"
@@ -195,7 +196,8 @@ Window TopAncestor(Window w) {
 // with its Firefox counterpart. "normal" uses the on-disk global profile;
 // every other jar is an in-memory profile of its own: "private" is replaced
 // at every new private session, and a site jar ("site:...", "private-site:...")
-// is never mirrored, since Firefox never sends it a cookies-replace.
+// or a Firefox container's ("container:<id>") is never mirrored, since
+// Firefox never sends it a cookies-replace.
 
 struct CookieRec {
   std::string domain, path, name, value;
@@ -511,6 +513,39 @@ std::map<std::string, std::unique_ptr<Jar>> g_jars;
 // callbacks may still refer to them. One small object per private session.
 std::vector<std::unique_ptr<Jar>> g_retired_jars;
 
+// Third-party cookies. Firefox keeps a third party's cookies apart for each
+// site it is embedded in, and WebKit's host refuses them; Chromium would
+// keep one set for every site, and the mirroring would then carry them into
+// Firefox's jar. So each profile is set as Chromium's own "Block third-party
+// cookies" setting sets it. HYBRID_THIRD_PARTY_COOKIES=1 leaves them allowed
+// (for a site whose sign-in runs in a frame of another site).
+void BlockThirdPartyCookies(CefRefPtr<CefRequestContext> context, const std::string& jar) {
+  CEF_REQUIRE_UI_THREAD();
+  if (std::getenv("HYBRID_THIRD_PARTY_COOKIES") || !context) return;
+  CefRefPtr<CefValue> mode = CefValue::Create();
+  mode->SetInt(1);  // Chromium's CookieControlsMode: block third-party
+  CefString error;
+  if (context->SetPreference("profile.cookie_controls_mode", mode, error)) {
+    Log("third-party cookies blocked in jar " + jar);
+  } else {
+    Log("third-party cookies NOT blocked in jar " + jar + ": " + error.ToString());
+  }
+}
+
+// A profile of its own is ready some time after it is asked for, and takes
+// settings only then.
+class JarContextHandler : public CefRequestContextHandler {
+ public:
+  explicit JarContextHandler(std::string jar) : jar_(std::move(jar)) {}
+  void OnRequestContextInitialized(CefRefPtr<CefRequestContext> context) override {
+    BlockThirdPartyCookies(context, jar_);
+  }
+
+ private:
+  std::string jar_;
+  IMPLEMENT_REFCOUNTING(JarContextHandler);
+};
+
 Jar* GetJar(const std::string& name) {
   auto it = g_jars.find(name);
   if (it != g_jars.end()) return it->second.get();
@@ -520,7 +555,7 @@ Jar* GetJar(const std::string& name) {
     // Empty cache path: everything (cookies, storage, cache) stays in memory,
     // in a profile of its own.
     CefRequestContextSettings s;
-    jar->context = CefRequestContext::CreateContext(s, nullptr);
+    jar->context = CefRequestContext::CreateContext(s, new JarContextHandler(name));
   }
   Jar* raw = jar.get();
   g_jars[name] = std::move(jar);
@@ -1424,7 +1459,17 @@ void HandleLine(const std::string& line) {
 
   // ---- session-wide commands
   if (cmd == "attach") {
-    TryAttach(c->GetInt("win"), c->GetString("marker"), 0);
+    const std::string marker = c->GetString("marker");
+    if (marker.empty()) {
+      // An empty marker is in every window's title: it would attach to
+      // whichever window came first.
+      auto d = Event("error");
+      d->SetInt("win", c->GetInt("win"));
+      d->SetString("msg", "attach without a window marker");
+      Emit(d);
+      return;
+    }
+    TryAttach(c->GetInt("win"), marker, 0);
     return;
   }
   if (cmd == "detach") {
@@ -1451,8 +1496,10 @@ void HandleLine(const std::string& line) {
   if (cmd == "cookies-replace") {
     std::vector<CookieRec> list;
     auto arr = c->GetList("cookies");
-    for (size_t i = 0; arr && i < arr->GetSize(); i++)
-      list.push_back(ReadCookieRec(arr->GetDictionary(i)));
+    for (size_t i = 0; arr && i < arr->GetSize(); i++) {
+      // Anything that isn't a cookie record is skipped, not read.
+      if (arr->GetType(i) == VTYPE_DICTIONARY) list.push_back(ReadCookieRec(arr->GetDictionary(i)));
+    }
     GetJar(JarName(c))->Replace(std::move(list));
     return;
   }
@@ -1495,12 +1542,16 @@ void HandleLine(const std::string& line) {
     return;
   }
   if (cmd == "separate-clear") {
-    // Firefox cleared all its cookies: clear the separate sites' jars too
-    // ("private-site:" ones for private=true), keeping their tabs open.
-    const char* prefix = c->GetBool("private") ? "private-site:" : "site:";
-    for (auto& [name, jar] : g_jars)
-      if (StartsWith(name, prefix) && !jar->retired)
-        jar->Manager()->DeleteCookies("", "", nullptr);
+    // Firefox cleared all its cookies: clear the jars it doesn't mirror too,
+    // keeping their tabs open: the separate sites' and the containers'
+    // ("private-site:" ones for private=true; private windows have no
+    // containers).
+    const bool priv = c->GetBool("private");
+    for (auto& [name, jar] : g_jars) {
+      const bool mine = priv ? StartsWith(name, "private-site:")
+                             : StartsWith(name, "site:") || StartsWith(name, "container:");
+      if (mine && !jar->retired) jar->Manager()->DeleteCookies("", "", nullptr);
+    }
     return;
   }
   if (cmd == "jar-end") {
@@ -1572,6 +1623,13 @@ void HandleLine(const std::string& line) {
     const int win_id = c->GetInt("win");
     if (!g_wins.count(win_id)) {
       Log("create for unattached window " + std::to_string(win_id));
+      return;
+    }
+    // Writing over a tab's entry would leave its browser and window behind
+    // with nothing to close them.
+    if (id < 0 || g_tabs.count(id)) {
+      Log(id < 0 ? std::string("create without a tab id")
+                 : "create for a tab id already in use: " + std::to_string(id));
       return;
     }
     Tab& t = g_tabs[id];
@@ -1719,6 +1777,8 @@ class HostApp : public CefApp, public CefBrowserProcessHandler {
   }
   void OnContextInitialized() override {
     g_client = new HostClient();
+    // The shared profile ("normal"); the others are set as they are made.
+    BlockThirdPartyCookies(CefRequestContext::GetGlobalContext(), "normal");
     std::thread(StdinThread).detach();
     CookiePollTick();
     PollPointer();

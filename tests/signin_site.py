@@ -269,6 +269,19 @@ asked.then(r => {
             return self.send("""<!doctype html><title>Third-party image</title>
 <body style="font:22px sans-serif;margin:30px"><h1>Third-party image</h1>
 <img src="http://%s/pixel.svg?from=third-party" width=16 height=16 alt="">""" % html.escape(via))
+        if u.path == "/tp-page":
+            # An image from another site that sets a cookie there: a
+            # third-party cookie. (SameSite=None is what lets a browser take
+            # one at all, and needs Secure; browsers accept that from
+            # localhost over plain http.)
+            via = arg("via", "localhost:%d" % PORT)
+            return self.send("""<!doctype html><title>Third-party cookie</title>
+<body style="font:22px sans-serif;margin:30px"><h1>Third-party cookie</h1>
+<img src="http://%s/tp-cookie" width=16 height=16 alt="">""" % html.escape(via))
+        if u.path == "/tp-cookie":
+            svg = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="#1b60d8"/></svg>'
+            return self.send(svg, "image/svg+xml",
+                             cookies=["tp=1; Path=/; Max-Age=3600; SameSite=None; Secure"])
         if u.path == "/stand-in-test":
             # A third-party script; the page reports whether the copy that ran
             # was the real one or a stand-in an extension (or the engine)

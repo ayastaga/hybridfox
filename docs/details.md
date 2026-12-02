@@ -374,6 +374,8 @@ but no test covers it for that engine.
 | Extension request filtering | yes | partly ([measured](extension-bridge.md)) | no |
 | Private windows | yes | yes | yes |
 | Separate sign-ins per site | (the shared jar) | yes | yes |
+| Container tabs | Firefox's containers | the container's own jar | the container's own jar (untested) |
+| Third-party cookies | kept apart per site | refused | refused |
 | Camera and microphone | Firefox's prompt | bar on the tab | bar on the tab |
 | Location, notifications, screen sharing | Firefox's prompt | refused | refused |
 | Crash recovery | (Firefox's) | yes | untested |
@@ -468,6 +470,28 @@ The cost: a sign-in that lives only in a container, or a third-party
 embed's partitioned cookie, isn't carried into engine tabs. Sign-ins made
 in normal (and private) tabs are.
 
+**A container tab keeps to its container in the engines too.** Switching a
+container tab to Blink or WebKit doesn't hand its page the shared jar (it
+would then show the site as whoever is signed in outside the container).
+Its engine pages use a jar of that container's own, named `container:<id>`:
+in memory, starting signed out, shared by that container's tabs in one
+engine, never mirrored with Firefox in either direction, and emptied when
+you clear all cookies in Firefox. A popup opened from a container tab, and
+the tabs *Compare in All Engines* opens beside one, stay in the container.
+The container's own Firefox sign-ins aren't carried over (see above), so
+such a tab asks you to sign in once per engine and browser run.
+*Test:* `test_container_tab_keeps_to_its_container_in_engines` (Blink).
+Untested: WebKit, popups and compared tabs from a container tab.
+
+**Third-party cookies are refused in both engines.** Firefox keeps a third
+party's cookies apart for each site it is embedded in. Chromium and WebKit
+would keep one set for all sites, and the mirroring would carry those into
+Firefox's jar, so both hosts refuse them: WebKit through its cookie policy,
+Chromium through its own "block third-party cookies" setting, set on every
+profile. A site whose sign-in runs in a frame of another site may need them:
+`HYBRID_THIRD_PARTY_COOKIES=1` leaves them allowed in Chromium.
+*Test:* `test_third_party_cookies_are_refused` (both engine hosts).
+
 Sites you choose to keep separate (pref `hybrid.separateSites`, a JSON
 list of sites) are left out of the mirroring in both directions, by
 registrable domain, so `www.example.com` and `.example.com` cookies count
@@ -532,7 +556,12 @@ Every run of the suite (CI on each push, Ubuntu 24.04 x86_64; and Ubuntu
   WebKit, pages running under its sandbox where `bwrap` works), camera and
   microphone requests passed on and answered, and other device permissions
   refused; for WebKit also cookie changes arriving without the poll; for Blink also fail-closed checks, substituted and
-  redirected responses, and that every subresource is checked.
+  redirected responses, and that every subresource is checked. Third-party
+  cookies refused (`test_third_party_cookies_are_refused`), and commands
+  with fields missing or of the wrong kind dropped without the host
+  stopping (`test_hosts_survive_unusable_commands`: a fixed list, then 150
+  mutated ones from a seed that is printed; `HYBRID_FUZZ_SEED` repeats a
+  run).
 - **The whole browser** (`tests/test_browser.py`, through Marionette):
   sign-ins across all three engines and between open tabs, private
   windows, site rules, the refusal bar, crash recovery, Safe Browsing and
@@ -540,15 +569,21 @@ Every run of the suite (CI on each push, Ubuntu 24.04 x86_64; and Ubuntu
   history, zoom, the placeholder page's identity, profile migration, the
   engine start page, the engine button's "no sandbox" label, the camera
   bar in Blink tabs (allow, always allow, block, and Firefox's own block),
-  and that no Chromium folder is left on disk.
+  that no Chromium folder is left on disk, container tabs keeping to their
+  container, private windows' separate sites following the private-window
+  tracking-protection setting
+  (`test_private_jars_follow_the_private_window_setting`), and engine events
+  the shell can't use being dropped without ending the reading
+  (`test_unusable_engine_events_are_dropped`).
 - **A random sequence** (`test_random_tab_operations_keep_the_browser_consistent`):
   40 steps of opening, closing, selecting, navigating, reloading and
   switching the engine of tabs, with one Blink crash, checking after each
   step that every tab is on the engine and address it should be, that the
   engine really loaded the page, and that nothing is leaked, dead or stuck;
   then that a sign-in reaches every tab. Steps run one after another, so it
-  doesn't cover operations that overlap. `HYBRID_STRESS_SEED` and
-  `HYBRID_STRESS_STEPS` choose another sequence.
+  doesn't cover operations that overlap. Each run draws a new sequence and
+  prints its seed; `HYBRID_STRESS_SEED` repeats one, and
+  `HYBRID_STRESS_STEPS` sets its length.
 - **Comparing engines** (`tests/test_browser.py`): a page opened in every
   engine, the selected tab leading the others through navigation and
   reload, engines redirected apart not chasing each other, and each
@@ -559,18 +594,26 @@ Every run of the suite (CI on each push, Ubuntu 24.04 x86_64; and Ubuntu
   tracked, nothing dead, failed or queued, only the selected tab's engine
   view shown) and, every fifth burst, that each tab still loads pages in its
   engine. It doesn't check which engine or address a tab ends on: an
-  overlapping switch is dropped on purpose. `HYBRID_STRESS_SEED` and
-  `HYBRID_RACE_ROUNDS` choose another sequence.
+  overlapping switch is dropped on purpose. A new sequence each run, as
+  above; `HYBRID_RACE_ROUNDS` sets its length.
 - **Downloads** (`tests/test_deps.py`): checksums enforced, pins respected.
 - **Past mistakes** (`tests/test_repo.py`), such as the engine's library
   search path.
+
+**With the sandboxes on.** `HYBRID_TEST_SANDBOX=1` starts the engine hosts
+in `tests/test_engine_protocol.py` with Chromium's sandbox on (and WebKit's
+where `bwrap` works), on a machine that allows user namespaces. CI runs that
+file once more this way after lifting the restriction on its runner; that
+step's result is shown but doesn't yet fail a run.
 
 Not tested automatically: HiDPI and fractional scaling, Wayland/XWayland
 on a real desktop, a window manager (the tests run without one), keyboard
 shortcuts inside engine tabs, the engine menus and context menus, session
 restore, dragging tabs between windows, Firefox's prompt for engine
-dialogs, the `.deb` package, Chromium tabs with the sandbox on, the
-browser as a whole with WebKit's sandbox on,
+dialogs, the `.deb` package, the browser as a whole with either engine's
+sandbox on (only the hosts on their own are), an engine crashing while one
+of its dialogs is open or a request of its is being checked (answers for
+the process that went are dropped),
 WebKit crash recovery, a real camera or microphone, and Fedora or Arch.
 
 ## Troubleshooting
@@ -603,7 +646,12 @@ WebKit crash recovery, a real camera or microphone, and Fedora or Arch.
   token there may sign you in again silently or ask once.
 - Container tabs, partitioned third-party cookies and first-party-isolated
   cookies are deliberately not shared with the other engines; see
-  [Cookies that stay in Firefox](#cookies-that-stay-in-firefox).
+  [Cookies that stay in Firefox](#cookies-that-stay-in-firefox). A
+  container tab's engine pages start signed out, in a jar of the
+  container's own.
+- Third-party cookies are refused in Blink and WebKit tabs. A site that
+  signs you in through a frame of another site may not work there;
+  `HYBRID_THIRD_PARTY_COOKIES=1` allows them in Blink.
 - Extensions that work inside pages (password-manager autofill, Dark Reader,
   userscripts, uBlock Origin's element hiding) don't reach engine tabs yet;
   only request filtering does, and not all of it: header changes (Privacy
@@ -688,6 +736,7 @@ tests/
   signin_site.py    local sign-in site that records each request
   chromium-only-test.html  page that works in Chromium but not Firefox
 third_party/        Firefox, CEF and test add-ons (created by scripts/deps.py)
+SECURITY.md         how to report a vulnerability, and what to know before relying on it
 LICENSE             MPL-2.0
 THIRD_PARTY_NOTICES.md  licences and trademarks of what HybridFox uses
 ```

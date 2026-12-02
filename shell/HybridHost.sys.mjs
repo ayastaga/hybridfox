@@ -12,6 +12,9 @@
  *    mirrored in either direction, and its engine tabs use a jar of their
  *    own ("site:example.com"; "private-site:..." in private windows) that
  *    starts empty and lives in memory until the browser closes.
+ *  - Container tabs: Firefox keeps each container's cookies apart, and so
+ *    do the engines. A container tab's engine pages use that container's
+ *    own jar ("container:<id>"), which is never mirrored either.
  *  - Protection and extensions: engines ask before loads; Firefox answers
  *    with its own Safe Browsing and tracking protection, and, for Chromium
  *    requests, with the verdict of installed request-filtering extensions
@@ -64,6 +67,9 @@ class Engine {
     this.attaching = new Set();
     this.jars = { normal: { started: false, ready: false }, private: { started: false, ready: false } };
     this.quitting = false; // we asked it to quit
+    // Counts this engine's processes. A new process numbers its requests
+    // from 1 again, so an answer worked out for an earlier one isn't its.
+    this.generation = 0;
     this.crashes = []; // when it exited unexpectedly (ms), for the restart limit
     this.restarts = 0;
     // sandboxState() callers waiting for the first "ready".
@@ -139,10 +145,15 @@ class Engine {
       return;
     }
     this.starting = false;
+    this.generation++;
     log(`${this.info.label} engine started at scale`, scale);
-    readLines(this.proc.stdout, line => onEngineLine(this, line));
-    readLines(this.proc.stderr, line => debug(`${this.name}:`, line));
     const proc = this.proc;
+    // Lines still in the pipe when a process has exited belong to tabs and
+    // requests that went with it; the next process reuses their numbers.
+    readLines(proc.stdout, line => {
+      if (this.proc === proc) onEngineLine(this, line);
+    });
+    readLines(proc.stderr, line => debug(`${this.name}:`, line));
     proc.wait().then(({ exitCode }) => {
       log(`${this.info.label} engine exited with code`, exitCode);
       if (this.proc === proc) this.onExit(exitCode);
@@ -230,6 +241,10 @@ Services.obs.addObserver(() => {
   shuttingDown = true;
 }, "quit-application-granted");
 
+// An engine's events are short. A "line" that grows past this is a broken
+// stream, and keeping it would only use up memory.
+const MAX_LINE = 8 * 1024 * 1024;
+
 async function readLines(pipe, onLine) {
   let buf = "";
   for (;;) {
@@ -238,8 +253,19 @@ async function readLines(pipe, onLine) {
     buf += chunk;
     let i;
     while ((i = buf.indexOf("\n")) >= 0) {
-      onLine(buf.slice(0, i));
+      const line = buf.slice(0, i);
       buf = buf.slice(i + 1);
+      // One line that can't be handled must not end the reading: every
+      // later event from this engine would be lost with it.
+      try {
+        onLine(line);
+      } catch (e) {
+        console.error("[hybrid] could not handle an engine line", e);
+      }
+    }
+    if (buf.length > MAX_LINE) {
+      log("dropped an engine line longer than", MAX_LINE, "characters");
+      buf = "";
     }
   }
 }
@@ -295,6 +321,10 @@ function onEngineLine(engine, line) {
     log("bad event", line);
     return;
   }
+  if (!ev || typeof ev !== "object" || typeof ev.event !== "string") {
+    log("bad event", line);
+    return;
+  }
   ev.engine = engine.name;
   if (DEBUG && !ev.event.startsWith("cookie") && ev.event !== "classify") debug(`<- ${engine.name}`, ev);
 
@@ -337,6 +367,11 @@ function onEngineLine(engine, line) {
       log(`${engine.name}:`, ev.msg);
       return;
     case "cookies-ready":
+      // Only the jars Firefox mirrors are tracked here.
+      if (!Object.hasOwn(engine.jars, ev.jar)) {
+        log(`${engine.info.label}: cookies-ready for a jar that isn't mirrored:`, ev.jar);
+        return;
+      }
       engine.jars[ev.jar].ready = true;
       log(`${engine.info.label} ${ev.jar} cookie jar ready:`, ev.count, "cookies mirrored");
       engine.flush();
@@ -430,6 +465,10 @@ const noVerdictFor = ev => (ev.kind === "resource" && !FAIL_OPEN ? NO_VERDICT : 
 const classifyStats = {};
 
 async function classify(engine, ev) {
+  // The process that asked. If it crashes while Firefox works out the
+  // answer, the new process numbers its requests from 1 again, and this
+  // verdict would answer a request it was never made for.
+  const proc = engine.proc;
   const scheme = /^([a-z]+):/i.exec(ev.url || "")?.[1] || "?";
   const statKey = `${engine.name}/${ev.kind}/${scheme}`;
   classifyStats[statKey] = (classifyStats[statKey] || 0) + 1;
@@ -463,7 +502,11 @@ async function classify(engine, ev) {
     }
   }
   if (reason) debug("blocking", ev.kind, ev.url, `(${reason})`);
-  if (engine.proc) engine.write({ cmd: "classified", req: ev.req, reason, cache, ...reply });
+  if (!engine.proc || engine.proc !== proc) {
+    debug("verdict for a process that has gone; dropped", ev.url);
+    return;
+  }
+  engine.write({ cmd: "classified", req: ev.req, reason, cache, ...reply });
 }
 
 HybridPrivacy.watch(() => {
@@ -818,8 +861,12 @@ export const HybridHost = {
     return !!site && Separate.sites.has(site);
   },
 
-  // The jar an engine tab showing |site| uses.
-  jarFor(site, isPrivate) {
+  // The jar an engine tab showing |site| uses. A tab in a container
+  // (|container| is its userContextId) uses that container's own jar for
+  // every site: Firefox doesn't mirror container cookies, and the shared
+  // jar holds the sign-ins the container exists to keep away from it.
+  jarFor(site, isPrivate, container = 0) {
+    if (container && !isPrivate) return "container:" + container;
     if (this.isSeparate(site)) return (isPrivate ? "private-site:" : "site:") + site;
     return isPrivate ? "private" : "normal";
   },
@@ -836,6 +883,20 @@ export const HybridHost = {
 
   send(engine, obj) {
     engines[engine]?.send(obj);
+  },
+
+  // Which of |name|'s processes is running: goes up each time one starts.
+  // Something that waits for the user (a dialog) compares it before
+  // answering, so an answer never reaches a process that didn't ask.
+  generationOf(name) {
+    return engines[name]?.generation ?? 0;
+  },
+
+  // For tests (HYBRID_TEST only): handle |line| as if |name|'s process had
+  // written it.
+  testLine(name, line) {
+    if (!env.get("HYBRID_TEST")) throw new Error("only for tests");
+    onEngineLine(engines[name], line);
   },
 
   // A snapshot of the session, for tests and debugging.

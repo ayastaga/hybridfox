@@ -2,7 +2,7 @@
 
 Several engines, one browser. Firefox on the outside, with Gecko, Blink and WebKit available per tab.
 
-<!-- demo video or screenshot goes here -->
+![One tab through Gecko, Blink and WebKit, signed in throughout](docs/screenshots/demo.gif)
 
 ## Why
 

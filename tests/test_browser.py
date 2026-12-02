@@ -88,6 +88,84 @@ def test_isolated_cookies_stay_in_firefox(browser, site):
     assert view["user"] == "plain", view
 
 
+COOKIE_VALUES = """
+return Services.cookies.getCookiesFromHost(arguments[0], arguments[1])
+  .filter(c => c.name === 'session').map(c => c.value).sort();
+"""
+
+
+def test_container_tab_keeps_to_its_container_in_engines(browser, site):
+    """A container tab is another identity. Its engine pages must not get
+    the shared jar (they would show the page as whoever is signed in
+    outside the container), and what they set stays out of both the shared
+    jar and Firefox's."""
+    browser.m.js(ADD_COOKIE, "127.0.0.1", "session", "plain", {})
+    browser.m.js(ADD_COOKIE, "127.0.0.1", "session", "work", {"userContextId": 1})
+    # Control: a tab outside any container gets the shared jar.
+    a = browser.m.js("return HybridTest.openTab(arguments[0], 'blink')", site.url("/"))
+    view = site.wait_for(lambda e: e["path"] == "/" and e["engine"] == "blink", what="plain Blink view")
+    print("plain tab: jar", browser.tab(a)["jar"], "- page saw", view["user"])
+    assert browser.tab(a)["jar"] == "normal" and view["user"] == "plain", view
+
+    site.reset()
+    b = browser.m.js("return HybridTest.openTab(arguments[0], 'blink', 1)", site.url("/"))
+    view = site.wait_for(lambda e: e["path"] == "/" and e["engine"] == "blink", what="container Blink view")
+    container = browser.m.js("return gBrowser.tabs[arguments[0]].userContextId", b)
+    print("container tab: userContextId", container, "jar", browser.tab(b)["jar"], "- page saw", view["user"])
+    assert container == 1, "the test's tab isn't in a container"
+    assert browser.tab(b)["jar"] == "container:1", browser.tab(b)
+    assert view["user"] is None, f"the container tab's page was given another identity's sign-in: {view}"
+
+    # A sign-in made there stays there.
+    browser.m.js("HybridTest.navigate(arguments[0], arguments[1])", b, site.url("/login?u=carol"))
+    site.wait_for(lambda e: e["path"] == "/" and e["engine"] == "blink" and e["user"] == "carol",
+                  what="sign-in inside the container tab")
+    time.sleep(2.5)  # more than two cookie polls
+    shared = browser.m.js(COOKIE_VALUES, "127.0.0.1", {})
+    in_container = browser.m.js(COOKIE_VALUES, "127.0.0.1", {"userContextId": 1})
+    print("Firefox's shared jar:", shared, "- Firefox's container jar:", in_container)
+    assert shared == ["plain"] and in_container == ["work"]
+    # ...and the plain tab is still who it was.
+    site.reset()
+    browser.m.js("HybridTest.reload(arguments[0])", a)
+    view = site.wait_for(lambda e: e["path"] == "/" and e["engine"] == "blink", what="plain tab reloaded")
+    assert view["user"] == "plain", view
+    # Typing another address in the container tab keeps it in its jar.
+    browser.m.js("HybridTest.navigate(arguments[0], arguments[1])", b, "http://" + site.other + "/")
+    time.sleep(1)
+    assert browser.tab(b)["jar"] == "container:1", browser.tab(b)
+
+
+# ------------------------------------------------------- the event reader --
+
+def test_unusable_engine_events_are_dropped(browser, site):
+    """An event the shell can't make sense of is dropped, not thrown out of
+    the reader: an exception there ends the reading, and with it every
+    later event from that engine."""
+    i = browser.m.js("return HybridTest.openTab(arguments[0], 'blink')", site.url("/"))
+    browser.wait_tab(i, lambda t: t["engine"] == "blink" and not t["loading"], what="Blink tab")
+    lines = [
+        "@@null", "@@[]", "@@7", '@@"ready"', "@@{}", '@@{"event":7}', '@@{"event":null,"id":1}',
+        '@@{"event":"cookies-ready"}', '@@{"event":"cookies-ready","jar":"nope","count":3}',
+        '@@{"event":"cookies-ready","jar":"__proto__"}', '@@{"event":"cookies-ready","jar":"constructor"}',
+        '@@{"event":"cookies-flushed"}', '@@{"event":"popup"}', '@@{"event":"popup","opener":424242}',
+        '@@{"event":"title","id":"x"}', '@@{"event":"closed","id":424242}', "@@{not json",
+    ]
+    for line in lines:
+        # Raises if the handler throws.
+        browser.m.js("HybridTest.engineLine('blink', arguments[0])", line)
+    st = blink_state(browser)
+    print("after", len(lines), "unusable events: failure", st["failure"], "- jars", sorted(st["jars"]))
+    assert st["failure"] is None and st["ready"], st
+    assert sorted(st["jars"]) == ["normal", "private"], st["jars"]
+    assert not browser.m.js("return 'ready' in Object.prototype")
+    # The real stream is still read: the tab follows a navigation.
+    site.reset()
+    browser.m.js("HybridTest.navigate(arguments[0], arguments[1])", i, site.url("/?after=bad-events"))
+    site.wait_for(lambda e: e["engine"] == "blink" and e["query"] == "after=bad-events", what="Blink loading a page")
+    browser.wait_tab(i, lambda t: "after=bad-events" in t["url"] and not t["loading"], what="tab following it")
+
+
 # --------------------------------------------------------- crash recovery --
 
 def blink_state(browser):
@@ -426,6 +504,28 @@ def test_tracking_protection_blocks_trackers_in_blink(browser, site):
     assert " blocked" in browser.m.js("return HybridTest.engineButton().label")
 
 
+def test_private_jars_follow_the_private_window_setting(browser):
+    """Firefox has a tracking-protection setting of its own for private
+    windows. Every jar of a private window follows it: the private jar, and
+    the separate sites' private jars ("private-site:...")."""
+    browser.m.js("""Services.prefs.setBoolPref('privacy.trackingprotection.enabled', false);
+                    Services.prefs.setBoolPref('privacy.trackingprotection.pbmode.enabled', true);""")
+    ask = """HybridTest.classify({kind: 'resource', url: 'https://itisatracker.org/pixel.gif',
+                                  top: 'https://example.com/', jar: arguments[0]}).then(resolve)"""
+    jars = ["normal", "site:example.com", "container:1", "private", "private-site:example.com"]
+    # Firefox loads its test lists a moment after it starts.
+    deadline = time.time() + 20
+    while True:
+        got = {jar: browser.m.js_async(ask, jar) for jar in jars}
+        if got["private"] or time.time() > deadline:
+            break
+        time.sleep(0.5)
+    print("verdicts with tracking protection on in private windows only:", got)
+    assert got["private"] == "tracking", got
+    assert got["private-site:example.com"] == "tracking", got
+    assert got["normal"] == "" and got["site:example.com"] == "" and got["container:1"] == "", got
+
+
 # ----------------------------------------------------------------- browser UI --
 
 def test_refusal_bar_offers_chromium(browser, site):
@@ -758,6 +858,16 @@ def eventually(check, timeout=15):
             time.sleep(0.2)
 
 
+def stress_seed():
+    """The seed of a random sequence: HYBRID_STRESS_SEED, or a new one each
+    run, so the suite doesn't replay one sequence for ever. Printed, so any
+    run can be repeated."""
+    import random
+    seed = int(os.environ.get("HYBRID_STRESS_SEED") or random.SystemRandom().randrange(1, 10 ** 9))
+    print(f"stress seed: {seed} (HYBRID_STRESS_SEED={seed} repeats this sequence)")
+    return seed
+
+
 def engines_built():
     return ["gecko", "blink"] + (["webkit"] if os.access(HOSTS["webkit"], os.X_OK) else [])
 
@@ -797,10 +907,11 @@ def test_overlapping_tab_operations_leave_the_browser_whole(browser, site):
     Which engine or address a tab ends on isn't checked: a switch asked for
     while another is under way on the tab is dropped on purpose, and a
     navigation fired mid-switch may be lost. The sequence comes from
-    HYBRID_STRESS_SEED (default 1); HYBRID_RACE_ROUNDS (default 15) sets its
-    length. A failure names the seed and every burst so far."""
+    HYBRID_STRESS_SEED (a new one each run, printed, unless set);
+    HYBRID_RACE_ROUNDS (default 15) sets its length. A failure names the seed
+    and every burst so far."""
     import random
-    seed = int(os.environ.get("HYBRID_STRESS_SEED", "1"))
+    seed = stress_seed()
     rounds = int(os.environ.get("HYBRID_RACE_ROUNDS", "15"))
     rng = random.Random(seed)
     engines = engines_built()
@@ -911,10 +1022,11 @@ def test_random_tab_operations_keep_the_browser_consistent(browser, site):
 
     Each step waits for the one before, so this finds states that go wrong,
     not races between overlapping operations. The sequence comes from a
-    seed: HYBRID_STRESS_SEED (default 1) and HYBRID_STRESS_STEPS (default
-    40) choose another; a failure names the seed and the steps so far."""
+    seed, a new one each run (printed) unless HYBRID_STRESS_SEED sets it;
+    HYBRID_STRESS_STEPS (default 40) sets its length. A failure names the
+    seed and the steps so far."""
     import random
-    seed = int(os.environ.get("HYBRID_STRESS_SEED", "1"))
+    seed = stress_seed()
     steps = int(os.environ.get("HYBRID_STRESS_STEPS", "40"))
     rng = random.Random(seed)
     engines = ["gecko", "blink"] + (["webkit"] if os.access(HOSTS["webkit"], os.X_OK) else [])

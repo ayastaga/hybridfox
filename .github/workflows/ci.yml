@@ -96,8 +96,24 @@ jobs:
           xvfb-run -a -s "-screen 0 1280x1024x24"
           python3 -m pytest -v -rs tests/test_browser.py
 
+      # Everything above runs both engines without their sandboxes (see
+      # HYBRID_NO_SANDBOX at the top). The runner can lift the restriction
+      # that makes that necessary, so the engine hosts are tested once more
+      # as people with a working sandbox run them. New, and not yet known to
+      # pass here: its result is shown but doesn't fail the run. Make it
+      # count (drop continue-on-error) once it has been green for a while.
+      - name: Engine protocol tests with the engines' sandboxes on
+        id: sandboxed
+        continue-on-error: true
+        env:
+          HYBRID_TEST_SANDBOX: "1"
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          xvfb-run -a -s "-screen 0 1280x1024x24" \
+            python3 -m pytest -v -rs -rP tests/test_engine_protocol.py -k "not sandbox_can_be_kept_off"
+
       - name: Upload screenshots and logs
-        if: failure()
+        if: failure() || steps.sandboxed.outcome == 'failure'
         uses: actions/upload-artifact@v4
         with:
           name: test-artifacts

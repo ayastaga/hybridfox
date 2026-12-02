@@ -78,6 +78,44 @@ static void log_msg(const char *msg) {
   emit(b);
 }
 
+/* Fields of a command. One that is missing, or of the wrong kind, gives the
+ * fallback: json-glib's own getters hand back NULL for a "string" that
+ * isn't one, and the code below would read through it. */
+static JsonNode *value_of(JsonObject *o, const char *k) {
+  JsonNode *n = o ? json_object_get_member(o, k) : NULL;
+  return n && JSON_NODE_HOLDS_VALUE(n) ? n : NULL;
+}
+static const char *str_of(JsonObject *o, const char *k, const char *fallback) {
+  JsonNode *n = value_of(o, k);
+  const char *s = n && json_node_get_value_type(n) == G_TYPE_STRING ? json_node_get_string(n) : NULL;
+  return s ? s : fallback;
+}
+static double double_of(JsonObject *o, const char *k, double fallback) {
+  JsonNode *n = value_of(o, k);
+  GType t = n ? json_node_get_value_type(n) : G_TYPE_INVALID;
+  if (t == G_TYPE_INT64) return (double)json_node_get_int(n);
+  if (t == G_TYPE_DOUBLE) return json_node_get_double(n);
+  return fallback;
+}
+static gint64 int_of(JsonObject *o, const char *k, gint64 fallback) {
+  JsonNode *n = value_of(o, k);
+  GType t = n ? json_node_get_value_type(n) : G_TYPE_INVALID;
+  if (t == G_TYPE_INT64) return json_node_get_int(n);
+  if (t == G_TYPE_DOUBLE) {
+    double d = json_node_get_double(n);
+    return d >= -2147483648.0 && d <= 2147483647.0 ? (gint64)d : fallback;
+  }
+  return fallback;
+}
+static gboolean bool_of(JsonObject *o, const char *k, gboolean fallback) {
+  JsonNode *n = value_of(o, k);
+  return n && json_node_get_value_type(n) == G_TYPE_BOOLEAN ? json_node_get_boolean(n) : fallback;
+}
+static JsonArray *array_of(JsonObject *o, const char *k) {
+  JsonNode *n = o ? json_object_get_member(o, k) : NULL;
+  return n && JSON_NODE_HOLDS_ARRAY(n) ? json_node_get_array(n) : NULL;
+}
+
 static gboolean g_quitting = FALSE;
 
 /* -------------------------------------------------------------- sandbox -- */
@@ -277,21 +315,21 @@ static const char *same_site_name(SoupSameSitePolicy p) {
 }
 
 static SoupCookie *cookie_from_json(JsonObject *o) {
-  const char *domain = json_object_get_string_member_with_default(o, "domain", "");
-  const char *path = json_object_get_string_member_with_default(o, "path", "/");
-  SoupCookie *c = soup_cookie_new(json_object_get_string_member_with_default(o, "name", ""),
-                                  json_object_get_string_member_with_default(o, "value", ""), domain,
+  const char *domain = str_of(o, "domain", "");
+  const char *path = str_of(o, "path", "/");
+  SoupCookie *c = soup_cookie_new(str_of(o, "name", ""),
+                                  str_of(o, "value", ""), domain,
                                   *path ? path : "/", -1);
-  soup_cookie_set_secure(c, json_object_get_boolean_member_with_default(o, "secure", FALSE));
-  soup_cookie_set_http_only(c, json_object_get_boolean_member_with_default(o, "httpOnly", FALSE));
-  if (!json_object_get_boolean_member_with_default(o, "session", TRUE)) {
-    GDateTime *dt = g_date_time_new_from_unix_utc((gint64)json_object_get_double_member_with_default(o, "expires", 0));
+  soup_cookie_set_secure(c, bool_of(o, "secure", FALSE));
+  soup_cookie_set_http_only(c, bool_of(o, "httpOnly", FALSE));
+  if (!bool_of(o, "session", TRUE)) {
+    GDateTime *dt = g_date_time_new_from_unix_utc((gint64)double_of(o, "expires", 0));
     if (dt) {
       soup_cookie_set_expires(c, dt);
       g_date_time_unref(dt);
     }
   }
-  const char *ss = json_object_get_string_member_with_default(o, "sameSite", "unset");
+  const char *ss = str_of(o, "sameSite", "unset");
   if (!strcmp(ss, "none")) soup_cookie_set_same_site_policy(c, SOUP_SAME_SITE_POLICY_NONE);
   else if (!strcmp(ss, "strict")) soup_cookie_set_same_site_policy(c, SOUP_SAME_SITE_POLICY_STRICT);
   else soup_cookie_set_same_site_policy(c, SOUP_SAME_SITE_POLICY_LAX);
@@ -534,8 +572,14 @@ static void jar_replace(Jar *jar, JsonArray *arr) {
   ReplaceCtx *rc = g_new0(ReplaceCtx, 1);
   rc->jar = jar;
   rc->remaining = n + 1; /* +1 so an empty list still finishes */
-  for (guint i = 0; i < n; i++)
+  for (guint i = 0; i < n; i++) {
+    /* Anything that isn't a cookie record is skipped, not read. */
+    if (!JSON_NODE_HOLDS_OBJECT(json_array_get_element(arr, i))) {
+      replace_one_done(rc);
+      continue;
+    }
     jar_apply(jar, cookie_from_json(json_array_get_object_element(arr, i)), G_CALLBACK(replace_one_done), rc);
+  }
   replace_one_done(rc);
 }
 
@@ -1136,13 +1180,13 @@ static gboolean try_attach(gpointer user) {
 }
 
 static void read_rect(JsonObject *c, Tab *t) {
-  if (json_object_has_member(c, "x")) t->x = json_object_get_int_member(c, "x");
-  if (json_object_has_member(c, "y")) t->y = json_object_get_int_member(c, "y");
-  if (json_object_has_member(c, "w")) t->w = json_object_get_int_member(c, "w");
-  if (json_object_has_member(c, "h")) t->h = json_object_get_int_member(c, "h");
+  t->x = int_of(c, "x", t->x);
+  t->y = int_of(c, "y", t->y);
+  t->w = int_of(c, "w", t->w);
+  t->h = int_of(c, "h", t->h);
 }
 
-static const char *jar_name(JsonObject *c) { return json_object_get_string_member_with_default(c, "jar", "normal"); }
+static const char *jar_name(JsonObject *c) { return str_of(c, "jar", "normal"); }
 
 /* Close a jar's tabs and drop its context (cookies, storage, cache). The Jar
  * stays allocated, inert, because cookie callbacks may still refer to it. */
@@ -1183,17 +1227,27 @@ static void handle_line(const char *line) {
     return;
   }
   JsonObject *c = json_node_get_object(json_parser_get_root(p));
-  const char *cmd = json_object_get_string_member_with_default(c, "cmd", "");
-  int id = json_object_has_member(c, "id") ? json_object_get_int_member(c, "id") : -1;
+  const char *cmd = str_of(c, "cmd", "");
+  int id = int_of(c, "id", -1);
   Tab *t = id >= 0 ? g_hash_table_lookup(tabs, GINT_TO_POINTER(id)) : NULL;
 
   if (!strcmp(cmd, "attach")) {
-    AttachCtx *ac = g_new0(AttachCtx, 1);
-    ac->win = json_object_get_int_member(c, "win");
-    ac->marker = g_strdup(json_object_get_string_member(c, "marker"));
-    g_timeout_add(50, try_attach, ac);
+    int win_id = int_of(c, "win", 0);
+    const char *marker = str_of(c, "marker", "");
+    if (!marker || !*marker) {
+      /* No marker to look for (and an empty one is in every window's title). */
+      JsonBuilder *b = event("error", -1);
+      add_int(b, "win", win_id);
+      add_str(b, "msg", "attach without a window marker");
+      emit(b);
+    } else {
+      AttachCtx *ac = g_new0(AttachCtx, 1);
+      ac->win = win_id;
+      ac->marker = g_strdup(marker);
+      g_timeout_add(50, try_attach, ac);
+    }
   } else if (!strcmp(cmd, "detach")) {
-    int win_id = json_object_get_int_member(c, "win");
+    int win_id = int_of(c, "win", -1);
     GList *vals = g_hash_table_get_values(tabs);
     for (GList *l = vals; l; l = l->next)
       if (((Tab *)l->data)->win == win_id) destroy_tab(l->data, TRUE);
@@ -1206,16 +1260,16 @@ static void handle_line(const char *line) {
     g_list_free(vals);
     gtk_main_quit();
   } else if (!strcmp(cmd, "unfocus")) {
-    focus_firefox(json_object_get_int_member_with_default(c, "win", -1));
+    focus_firefox(int_of(c, "win", -1));
   } else if (!strcmp(cmd, "cookies-replace")) {
-    jar_replace(get_jar(jar_name(c)), json_object_get_array_member(c, "cookies"));
+    jar_replace(get_jar(jar_name(c)), array_of(c, "cookies"));
   } else if (!strcmp(cmd, "cookie-set")) {
     jar_apply(get_jar(jar_name(c)), cookie_from_json(c), NULL, NULL);
   } else if (!strcmp(cmd, "cookie-del")) {
     jar_delete(get_jar(jar_name(c)), cookie_from_json(c));
   } else if (!strcmp(cmd, "cookies-flush")) {
     Jar *jar = get_jar(jar_name(c));
-    int req = json_object_get_int_member(c, "req");
+    int req = int_of(c, "req", 0);
     g_array_append_val(jar->flush_reqs, req);
     jar_poll(jar);
   } else if (!strcmp(cmd, "cookies-dump")) {
@@ -1234,13 +1288,17 @@ static void handle_line(const char *line) {
     retire_jar("private"); /* its tabs, even if the jar was never created */
     emit(event("private-ended", -1));
   } else if (!strcmp(cmd, "separate-clear")) {
-    /* Firefox cleared all its cookies: clear the separate sites' jars too. */
-    const char *prefix = json_object_get_boolean_member_with_default(c, "private", FALSE) ? "private-site:" : "site:";
+    /* Firefox cleared all its cookies: clear the jars it doesn't mirror too,
+     * the separate sites' and the containers' (private windows have no
+     * containers). */
+    gboolean priv = bool_of(c, "private", FALSE);
     GHashTableIter it;
     gpointer k, v;
     g_hash_table_iter_init(&it, jars);
     while (g_hash_table_iter_next(&it, &k, &v))
-      if (g_str_has_prefix(k, prefix) && ((Jar *)v)->context)
+      if ((priv ? g_str_has_prefix(k, "private-site:")
+                : g_str_has_prefix(k, "site:") || g_str_has_prefix(k, "container:")) &&
+          ((Jar *)v)->context)
         webkit_website_data_manager_clear(webkit_web_context_get_website_data_manager(((Jar *)v)->context),
                                           WEBKIT_WEBSITE_DATA_COOKIES, 0, NULL, NULL, NULL);
   } else if (!strcmp(cmd, "jar-end")) {
@@ -1251,28 +1309,28 @@ static void handle_line(const char *line) {
     add_str(b, "jar", name);
     emit(b);
   } else if (!strcmp(cmd, "classified")) {
-    resolve_check(json_object_get_int_member(c, "req"), json_object_get_string_member_with_default(c, "reason", ""));
+    resolve_check(int_of(c, "req", 0), str_of(c, "reason", ""));
   } else if (!strcmp(cmd, "protection-reset")) {
     /* no per-request cache in this host */
   } else if (!strcmp(cmd, "dialog-reply")) {
-    int req = json_object_get_int_member(c, "req");
+    int req = int_of(c, "req", 0);
     WebKitScriptDialog *d = g_hash_table_lookup(dialogs, GINT_TO_POINTER(req));
     if (d) {
-      gboolean ok = json_object_get_boolean_member_with_default(c, "ok", FALSE);
+      gboolean ok = bool_of(c, "ok", FALSE);
       WebKitScriptDialogType type = webkit_script_dialog_get_dialog_type(d);
       if (type == WEBKIT_SCRIPT_DIALOG_CONFIRM || type == WEBKIT_SCRIPT_DIALOG_BEFORE_UNLOAD_CONFIRM)
         webkit_script_dialog_confirm_set_confirmed(d, ok);
       else if (type == WEBKIT_SCRIPT_DIALOG_PROMPT)
-        webkit_script_dialog_prompt_set_text(d, ok ? json_object_get_string_member_with_default(c, "text", "") : NULL);
+        webkit_script_dialog_prompt_set_text(d, ok ? str_of(c, "text", "") : NULL);
       g_hash_table_steal(dialogs, GINT_TO_POINTER(req));
       webkit_script_dialog_close(d);
       webkit_script_dialog_unref(d);
     }
   } else if (!strcmp(cmd, "permission-reply")) {
-    int req = json_object_get_int_member(c, "req");
+    int req = int_of(c, "req", 0);
     MediaRequest *r = g_hash_table_lookup(media_requests, GINT_TO_POINTER(req));
     if (r) {
-      if (json_object_get_boolean_member_with_default(c, "allow", FALSE)) webkit_permission_request_allow(r->request);
+      if (bool_of(c, "allow", FALSE)) webkit_permission_request_allow(r->request);
       else webkit_permission_request_deny(r->request);
       g_hash_table_remove(media_requests, GINT_TO_POINTER(req));
     }
@@ -1281,9 +1339,13 @@ static void handle_line(const char *line) {
       /* Let pending cookie writes land so the first request carries them. */
       g_timeout_add(20, retry_line, g_strdup(line));
     } else {
-      int win_id = json_object_get_int_member(c, "win");
+      int win_id = int_of(c, "win", -1);
       if (!g_hash_table_contains(wins, GINT_TO_POINTER(win_id))) {
         log_msg("create for unattached window");
+      } else if (id < 0 || t) {
+        /* Writing over a tab's entry would leave its view behind with
+         * nothing to close it. */
+        log_msg(id < 0 ? "create without a tab id" : "create for a tab id already in use");
       } else {
         t = g_new0(Tab, 1);
         t->id = id;
@@ -1291,7 +1353,7 @@ static void handle_line(const char *line) {
         t->jar = g_strdup(jar_name(c));
         t->zoom = 1;
         read_rect(c, t);
-        t->visible = json_object_get_boolean_member_with_default(c, "visible", TRUE);
+        t->visible = bool_of(c, "visible", TRUE);
         Jar *jar = get_jar(t->jar);
         WebKitUserContentManager *watcher = new_problem_watcher(id);
         t->view = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "web-context", jar->context,
@@ -1300,7 +1362,8 @@ static void handle_line(const char *line) {
         g_hash_table_insert(tabs, GINT_TO_POINTER(id), t);
         wire_view(t);
         place_tab(t);
-        webkit_web_view_load_uri(t->view, json_object_get_string_member(c, "url"));
+        const char *url = str_of(c, "url", NULL);
+        if (url) webkit_web_view_load_uri(t->view, url);
         if (t->visible) focus_tab(t);
         emit(event("created", id));
       }
@@ -1322,19 +1385,20 @@ static void handle_line(const char *line) {
     if (focused_tab == id) focus_firefox(t->win);
     destroy_tab(t, TRUE);
   } else if (!strcmp(cmd, "navigate")) {
-    webkit_web_view_load_uri(t->view, json_object_get_string_member(c, "url"));
+    const char *url = str_of(c, "url", NULL);
+    if (url) webkit_web_view_load_uri(t->view, url);
   } else if (!strcmp(cmd, "back")) {
     webkit_web_view_go_back(t->view);
   } else if (!strcmp(cmd, "forward")) {
     webkit_web_view_go_forward(t->view);
   } else if (!strcmp(cmd, "reload")) {
-    if (json_object_get_boolean_member_with_default(c, "skipCache", FALSE)) webkit_web_view_reload_bypass_cache(t->view);
+    if (bool_of(c, "skipCache", FALSE)) webkit_web_view_reload_bypass_cache(t->view);
     else webkit_web_view_reload(t->view);
   } else if (!strcmp(cmd, "stop")) {
     webkit_web_view_stop_loading(t->view);
   } else if (!strcmp(cmd, "zoom")) {
     /* The shell sends Chromium-style levels: factor = 1.2 ^ level. */
-    t->zoom = pow(1.2, json_object_get_double_member(c, "level"));
+    t->zoom = pow(1.2, double_of(c, "level", 0));
     apply_zoom(t);
   } else if (!strcmp(cmd, "focus")) {
     focus_tab(t);

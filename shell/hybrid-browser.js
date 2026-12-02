@@ -137,6 +137,8 @@
           inBackground: !!ev.background,
           relatedToCurrent: true,
           ownerTab: opener,
+          // A container tab's popup stays in its container.
+          userContextId: opener?.userContextId || 0,
         });
         // Popups share their opener's profile in the engine.
         adopt(newTab, ev.engine, ev.id, ev.url, opener?._hybrid?.jar);
@@ -392,8 +394,9 @@
   // ---- separate sites ("keep example.com's sign-ins separate"): its engine
   // tabs use a jar of their own and its cookies are never mirrored with
   // Firefox's (see HybridHost).
-  function jarFor(url) {
-    return HybridHost.jarFor(siteOf(url), isPrivate);
+  // |tab| decides too: a container tab keeps to its container's jar.
+  function jarFor(url, tab) {
+    return HybridHost.jarFor(siteOf(url), isPrivate, tab?.userContextId || 0);
   }
   function isSeparateJar(jar) {
     return !!jar && jar !== JAR;
@@ -516,10 +519,10 @@
     ensureFrameScript(browser);
     if (h.identityOrigin !== uri.prePath) {
       try {
-        const principal = Services.scriptSecurityManager.createContentPrincipal(
-          uri,
-          isPrivate ? { privateBrowsingId: 1 } : {}
-        );
+        // The tab's own kind of identity: private, or its container's.
+        const attrs = isPrivate ? { privateBrowsingId: 1 } : {};
+        if (tab.userContextId) attrs.userContextId = tab.userContextId;
+        const principal = Services.scriptSecurityManager.createContentPrincipal(uri, attrs);
         h.mirrorGuard = Date.now();
         browser.createAboutBlankDocumentViewer(principal, principal);
         h.identityOrigin = uri.prePath;
@@ -624,7 +627,7 @@
     usedEngines.add(engine);
     const id = HybridHost.allocTabId(winId, engine);
     const visible = tab.selected && !overlayOpen;
-    const jar = jarFor(url);
+    const jar = jarFor(url, tab);
     tab._hybrid = newState(engine, id, url, tab.label, visible);
     tab._hybrid.jar = jar;
     tabsById.set(id, tab);
@@ -664,7 +667,10 @@
     try {
       SessionStore.deleteCustomTabValue(tab, SESSION_KEY);
     } catch (e) {}
-    const target = urlOverride || h.url;
+    // The address comes from the engine, which got it from a page, and
+    // Gecko loads it here on the browser's own authority: only ever a page
+    // address (as openInEngine takes), never one of Firefox's own.
+    const target = webURL(urlOverride || h.url);
     // The user chose Gecko for this site in this tab: don't bounce it back
     // because of a site rule.
     tab._hybridManualGecko = siteOf(target);
@@ -683,7 +689,7 @@
     if (!h || h.switching) return;
     const old = await leaveEngine(tab);
     if (!old) return;
-    log(`reopening ${LABEL[old.engine]} tab`, old.id, "in jar", jarFor(url || old.url));
+    log(`reopening ${LABEL[old.engine]} tab`, old.id, "in jar", jarFor(url || old.url, tab));
     openInEngine(tab, old.engine, url || old.url);
   }
 
@@ -692,7 +698,7 @@
     const moves = [];
     for (const tab of [...tabsById.values()]) {
       const h = tab._hybrid;
-      if (h && !h.switching && h.jar !== jarFor(h.url)) moves.push(reopenInJar(tab));
+      if (h && !h.switching && h.jar !== jarFor(h.url, tab)) moves.push(reopenInJar(tab));
     }
     await Promise.all(moves);
     updateChrome();
@@ -916,7 +922,7 @@
     // Typed addresses, bookmarks and history go to the jar their site calls
     // for. (Links followed inside the page stay in the tab's jar, so sign-in
     // redirects through other sites keep working.)
-    if (url !== "about:blank" && jarFor(url) !== h.jar) {
+    if (url !== "about:blank" && jarFor(url, tab) !== h.jar) {
       reopenInJar(tab, url);
       return;
     }
@@ -1001,8 +1007,14 @@
   // Firefox's own tab prompts. The engine view hides while one is open.
   async function showDialog(tab, ev) {
     const h = tab?._hybrid;
-    const reply = (ok, text = "") =>
-      send(ev.engine, { cmd: "dialog-reply", req: ev.req, ok: !!ok, text: String(text ?? "") });
+    // The engine process that asked. If it crashes while the prompt is
+    // open, its tabs reopen in a new process that numbers its dialogs from
+    // 1 again: this answer isn't for any of them.
+    const generation = HybridHost.generationOf(ev.engine);
+    const sameProcess = () => HybridHost.generationOf(ev.engine) === generation;
+    const reply = (ok, text = "") => {
+      if (sameProcess()) send(ev.engine, { cmd: "dialog-reply", req: ev.req, ok: !!ok, text: String(text ?? "") });
+    };
     if (!h) {
       reply(false);
       return;
@@ -1037,7 +1049,8 @@
     } catch (e) {
       log("dialog failed", e);
     }
-    h.dialogs--;
+    // onEngineRestart has already set the count back to 0 for a new process.
+    if (sameProcess()) h.dialogs = Math.max(0, h.dialogs - 1);
     syncVisibility();
     reply(ok, text);
   }
@@ -1439,6 +1452,8 @@
       const member = gBrowser.addTrustedTab(engine === "gecko" ? url : "about:blank", {
         inBackground: true,
         index: index++,
+        // Compared with the same sign-ins: a container tab's stay in it.
+        userContextId: tab.userContextId || 0,
       });
       member._compare = group;
       member.setAttribute("hybrid-compare", "true");
@@ -1964,8 +1979,12 @@
       isPrivate,
       winId: () => winId,
       switchEngine: (engine, url, index) => switchEngine(tabAt(index), engine, url),
-      openTab(url, engine) {
-        const tab = gBrowser.addTrustedTab(engine ? "about:blank" : url, { inBackground: false });
+      // |container|: a userContextId, for a container tab.
+      openTab(url, engine, container) {
+        const tab = gBrowser.addTrustedTab(engine ? "about:blank" : url, {
+          inBackground: false,
+          userContextId: container || 0,
+        });
         if (engine) switchEngine(tab, engine, url);
         return tabIndex(tab);
       },
@@ -2082,6 +2101,13 @@
       setSeparate: (site, on) => setSeparate(site, on),
       separateSites: () => HybridHost.separateSites(),
       probe: (url, type) => probe({ id: gBrowser.selectedTab._hybrid?.id, url, type }),
+      // Hand an engine's event reader a line, as if its process wrote it.
+      engineLine: (engine, line) => HybridHost.testLine(engine, line),
+      // What Firefox's protections say about a request (HybridPrivacy).
+      classify: async request => {
+        const { HybridPrivacy } = ChromeUtils.importESModule("resource://hybrid/HybridPrivacy.sys.mjs");
+        return HybridPrivacy.classify(request);
+      },
     };
   }
 

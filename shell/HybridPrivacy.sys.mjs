@@ -119,7 +119,9 @@ export const HybridPrivacy = {
     } catch (e) {
       return "";
     }
-    const isPrivate = jar === "private";
+    // A private window's jars: "private", and its separate sites' own
+    // ("private-site:..."). Both follow the private-window settings.
+    const isPrivate = jar === "private" || String(jar || "").startsWith("private-");
 
     if (kind === "navigation") {
       const features = safeBrowsingFeatures();
