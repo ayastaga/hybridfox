@@ -939,8 +939,18 @@ static void emit_find(WebKitFindController *fc, guint count) {
   add_bool(b, "final", TRUE);
   emit(b);
 }
-static void on_found_text(WebKitFindController *fc, guint count, gpointer u) { emit_find(fc, count); }
-static void on_find_failed(WebKitFindController *fc, gpointer u) { emit_find(fc, 0); }
+/* Moving to the next or previous match, WebKit reports "1 found", not how
+ * many there are: the number from the search itself is kept and said again. */
+static void on_found_text(WebKitFindController *fc, guint count, gpointer u) {
+  guint known = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(fc), "hybrid-count"));
+  if (g_object_get_data(G_OBJECT(fc), "hybrid-stepping") && known) count = known;
+  else g_object_set_data(G_OBJECT(fc), "hybrid-count", GUINT_TO_POINTER(count));
+  emit_find(fc, count);
+}
+static void on_find_failed(WebKitFindController *fc, gpointer u) {
+  g_object_set_data(G_OBJECT(fc), "hybrid-count", NULL);
+  emit_find(fc, 0);
+}
 
 /* -------------------------------------------------------------- printing -- */
 /* A page is printed by writing it out as a PDF, which Firefox then opens and
@@ -1722,12 +1732,14 @@ static void handle_line(const char *line) {
     if (!*text) {
       webkit_find_controller_search_finish(fc);
     } else if (bool_of(c, "next", FALSE) && !g_strcmp0(text, webkit_find_controller_get_search_text(fc))) {
+      g_object_set_data(G_OBJECT(fc), "hybrid-stepping", GINT_TO_POINTER(1));
       if (forward) webkit_find_controller_search_next(fc);
       else webkit_find_controller_search_previous(fc);
     } else {
       guint32 options = WEBKIT_FIND_OPTIONS_WRAP_AROUND;
       if (!bool_of(c, "matchCase", FALSE)) options |= WEBKIT_FIND_OPTIONS_CASE_INSENSITIVE;
       if (!forward) options |= WEBKIT_FIND_OPTIONS_BACKWARDS;
+      g_object_set_data(G_OBJECT(fc), "hybrid-stepping", NULL);
       webkit_find_controller_search(fc, text, options, 1000);
     }
   } else if (!strcmp(cmd, "find-stop")) {

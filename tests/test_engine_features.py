@@ -55,9 +55,14 @@ def test_script_values_come_back(engine, start_host, site):
 
 # ---------------------------------------------------------- find in page --
 
-def find_result(h, timeout=10):
-    """The final count for the find just asked for."""
-    return h.wait(lambda e: e.get("event") == "find" and e.get("final") is not False, timeout, "a find result")
+def find_result(h, count, active=None, timeout=10):
+    """The find result with |count| matches (and, where the engine says
+    which is selected, match number |active|). Chromium reports the count
+    first and the selected match in a second result, so waiting for "the
+    next result" could catch the tail of the search before."""
+    return h.wait(lambda e: e.get("event") == "find" and e.get("final") is not False and e.get("count") == count
+                  and (active is None or e.get("active") == active),
+                  timeout, f"a find result with {count} matches" + (f", match {active} selected" if active else ""))
 
 
 def test_find_counts_matches(engine, start_host, site):
@@ -65,20 +70,20 @@ def test_find_counts_matches(engine, start_host, site):
     h.create(1, site.url("/tall"))
     h.mark()
     h.send(cmd="find", id=1, text="needle", forward=True, next=False, matchCase=False)
-    first = find_result(h)
+    selected = (lambda n: n) if engine == "blink" else (lambda n: None)  # only Chromium says which
+    first = find_result(h, 3, selected(1))
     print(f"{engine}: 'needle' -> {first}")
-    assert first["count"] == 3, first
     h.mark()
     h.send(cmd="find", id=1, text="needle", forward=True, next=True, matchCase=False)
-    second = find_result(h)
+    second = find_result(h, 3, selected(2))
     print(f"{engine}: next -> {second}")
-    assert second["count"] == 3, second
-    if engine == "blink":  # Chromium says which match is selected
-        assert (first["active"], second["active"]) == (1, 2), (first, second)
+    h.mark()
+    h.send(cmd="find", id=1, text="needle", forward=False, next=True, matchCase=False)
+    back = find_result(h, 3, selected(1))
+    print(f"{engine}: previous -> {back}")
     h.mark()
     h.send(cmd="find", id=1, text="haystack", forward=True, next=False, matchCase=False)
-    none = find_result(h)
-    assert none["count"] == 0, none
+    find_result(h, 0)
     h.send(cmd="find-stop", id=1)
     ok, title = h.eval(1, "document.title")
     assert ok and title == "Tall page"  # still there, still answering

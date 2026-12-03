@@ -2169,6 +2169,10 @@ class HostApp : public CefApp, public CefBrowserProcessHandler {
       const CefString&, CefRefPtr<CefCommandLine> command_line) override {
     // Windowed embedding needs X11; under Wayland this runs on XWayland.
     command_line->AppendSwitchWithValue("ozone-platform", "x11");
+    // HTTP sign-in: ask the host (GetAuthCredentials), which asks Firefox.
+    // Without this Chromium waits to show a prompt of its own, and an
+    // embedded view has none: the page would just stay on "401".
+    command_line->AppendSwitch("disable-chrome-login-prompt");
     // Keep Chromium's own keyring prompts out of the way in the prototype.
     command_line->AppendSwitchWithValue("password-store", "basic");
     // Animate wheel scrolling like Chrome on Linux does.

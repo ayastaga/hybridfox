@@ -204,10 +204,11 @@ def test_find_bar_searches_the_engine_page(browser, site):
     b = browser
     i = open_tab(b, site.url("/tall"), "blink")
     assert b.m.js("return HybridTest.find(arguments[0], 'needle')", i)
-    st = wait_for("the count of matches", lambda: (lambda s: s if s and s["count"] == 3 else None)(
+    # Chromium says how many first ("3 matches"), then which is selected.
+    st = wait_for("'1 of 3'", lambda: (lambda s: s if s and s["label"] == "1 of 3" else None)(
         b.m.js("return HybridTest.findState(arguments[0])", i)))
     print("find 'needle':", st)
-    assert st["label"] == "1 of 3", st
+    assert st["count"] == 3, st
     b.m.js("HybridTest.find(arguments[0], 'needle', true)", i)
     wait_for("the second match", lambda: b.m.js("return HybridTest.findState(arguments[0])", i)["label"] == "2 of 3")
     b.m.js("HybridTest.find(arguments[0], 'haystack')", i)
