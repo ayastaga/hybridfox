@@ -45,6 +45,7 @@
 #include "include/cef_client.h"
 #include "include/cef_command_line.h"
 #include "include/cef_cookie.h"
+#include "include/cef_download_handler.h"
 #include "include/cef_jsdialog_handler.h"
 #include "include/cef_parser.h"
 #include "include/cef_request_context.h"
@@ -968,9 +969,88 @@ void ResolveCheckWith(int req, const Verdict& v, bool from_timeout) {
   }
 }
 
-// --------------------------------------------------------------- client --
+// ------------------------------------------------------------ downloads --
+// Chromium drops a download nobody takes, so the host takes each one: it is
+// saved into the folder Firefox downloads to (the shell says which, with a
+// "downloads" command; until then, the user's own Downloads folder) and
+// reported to the shell, which shows it and lists it among Firefox's.
 
+std::string g_download_dir;
+std::map<uint32_t, int> g_download_tabs;  // download id -> tab that started it
+std::map<uint32_t, CefRefPtr<CefDownloadItemCallback>> g_download_callbacks;
+
+std::string DownloadDir() {
+  if (!g_download_dir.empty()) return g_download_dir;
+  const char* home = std::getenv("HOME");
+  return std::string(home && *home ? home : "/tmp") + "/Downloads";
+}
+
+// Where a new file called |name| goes in |dir|. The name comes from a site:
+// nothing in it may lead out of the folder or hide the file, and a file
+// already there is never written over (" (1)", " (2)"... before the
+// extension instead).
+std::string FreePath(const std::string& dir, std::string name) {
+  for (char& ch : name)
+    if (ch == '/' || static_cast<unsigned char>(ch) < 0x20) ch = '_';
+  while (!name.empty() && name[0] == '.') name.erase(0, 1);
+  if (name.empty()) name = "download";
+  const size_t dot = name.rfind('.');
+  const bool has_ext = dot != std::string::npos && dot > 0;
+  const std::string stem = has_ext ? name.substr(0, dot) : name;
+  const std::string ext = has_ext ? name.substr(dot) : "";
+  std::string path = dir + "/" + name;
+  for (int n = 1; n < 1000 && access(path.c_str(), F_OK) == 0; n++)
+    path = dir + "/" + stem + " (" + std::to_string(n) + ")" + ext;
+  return path;
+}
+
+void EmitDownload(CefRefPtr<CefDownloadItem> item, const char* state,
+                  const std::string& path, const std::string& reason = "") {
+  auto t = g_download_tabs.find(item->GetId());
+  auto d = Event("download", t == g_download_tabs.end() ? -1 : t->second);
+  d->SetInt("dl", static_cast<int>(item->GetId()));
+  d->SetString("state", state);
+  d->SetString("url", item->GetURL());
+  d->SetString("path", path);
+  d->SetString("name", path.substr(path.rfind('/') + 1));
+  d->SetString("mime", item->GetMimeType());
+  d->SetDouble("received", static_cast<double>(item->GetReceivedBytes()));
+  d->SetDouble("total", static_cast<double>(item->GetTotalBytes()));
+  if (!reason.empty()) d->SetString("reason", reason);
+  Emit(d);
+}
+
+// -------------------------------------------------------------- DevTools --
+// Chromium's own, in a window of their own. They get a client that isn't
+// the tabs': the tabs' would take the new window for a tab.
+
+int g_devtools_open = 0;
 void MaybeFinishQuit();
+
+class DevToolsClient : public CefClient, public CefLifeSpanHandler {
+ public:
+  CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+  void OnAfterCreated(CefRefPtr<CefBrowser>) override { g_devtools_open++; }
+  void OnBeforeClose(CefRefPtr<CefBrowser>) override {
+    g_devtools_open--;
+    MaybeFinishQuit();  // quitting waits for these windows too
+  }
+
+ private:
+  IMPLEMENT_REFCOUNTING(DevToolsClient);
+};
+
+void ShowDevToolsFor(CefRefPtr<CefBrowser> b) {
+  CefWindowInfo info;
+  info.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
+  info.bounds.width = 1100;
+  info.bounds.height = 700;
+  CefString(&info.window_name) = "DevTools (Chromium)";
+  // Asked for again while open, Chromium brings the window forward.
+  b->GetHost()->ShowDevTools(info, new DevToolsClient(), CefBrowserSettings(), CefPoint());
+}
+
+// --------------------------------------------------------------- client --
 
 class HostClient : public CefClient,
                    public CefDisplayHandler,
@@ -980,6 +1060,7 @@ class HostClient : public CefClient,
                    public CefJSDialogHandler,
                    public CefRequestHandler,
                    public CefPermissionHandler,
+                   public CefDownloadHandler,
                    public CefResourceRequestHandler {
  public:
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
@@ -1096,6 +1177,42 @@ class HostClient : public CefClient,
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
   CefRefPtr<CefKeyboardHandler> GetKeyboardHandler() override { return this; }
   CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return this; }
+  CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
+
+  // Downloads (see "downloads" above). All on the UI thread.
+  bool CanDownload(CefRefPtr<CefBrowser>, const CefString&, const CefString&) override {
+    return true;
+  }
+  bool OnBeforeDownload(CefRefPtr<CefBrowser> b, CefRefPtr<CefDownloadItem> item,
+                        const CefString& suggested_name,
+                        CefRefPtr<CefBeforeDownloadCallback> callback) override {
+    const std::string dir = DownloadDir();
+    mkdir(dir.c_str(), 0755);  // Firefox makes its folder on first use too
+    const std::string path = FreePath(dir, suggested_name.ToString());
+    g_download_tabs[item->GetId()] = TabIdFor(b);
+    callback->Continue(path, false);
+    EmitDownload(item, "started", path);
+    return true;
+  }
+  void OnDownloadUpdated(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem> item,
+                         CefRefPtr<CefDownloadItemCallback> callback) override {
+    const uint32_t dl = item->GetId();
+    if (!g_download_tabs.count(dl)) return;  // not placed yet, or already over
+    const char* end = item->IsComplete()      ? "done"
+                      : item->IsCanceled()    ? "canceled"
+                      : item->IsInterrupted() ? "failed"
+                                              : nullptr;
+    if (!end) {
+      g_download_callbacks[dl] = callback;  // what "download-cancel" uses
+      return;
+    }
+    EmitDownload(item, end, item->GetFullPath().ToString(),
+                 item->IsInterrupted()
+                     ? "interrupted (" + std::to_string(static_cast<int>(item->GetInterruptReason())) + ")"
+                     : std::string());
+    g_download_tabs.erase(dl);
+    g_download_callbacks.erase(dl);
+  }
 
   // Camera and microphone: ask Firefox (see g_media_requests). Screen
   // capture has nothing to choose a screen with here, and a browser that
@@ -1300,6 +1417,8 @@ class HostClient : public CefClient,
       case 0x45: if (ctrl && alt) key = "ctrl+alt+e"; break;
       case 0x75: key = "f6"; break;
       case 0x74: key = shift ? "shift+f5" : "f5"; break;
+      case 0x7B: key = "devtools"; break;                          // F12
+      case 0x49: if (ctrl && shift) key = "devtools"; break;       // Ctrl+Shift+I
       case 0x52: if (ctrl) key = shift ? "ctrl+shift+r" : "ctrl+r"; break;
       case 0xBB: case 0x6B: if (ctrl) key = "zoom-in"; break;    // = / numpad +
       case 0xBD: case 0x6D: if (ctrl) key = "zoom-out"; break;   // - / numpad -
@@ -1367,11 +1486,12 @@ class HostClient : public CefClient,
 CefRefPtr<HostClient> g_client;
 
 void MaybeFinishQuit() {
-  if (g_quitting && g_tabs.empty()) CefQuitMessageLoop();
+  if (g_quitting && g_tabs.empty() && g_devtools_open <= 0) CefQuitMessageLoop();
 }
 
 void CloseTab(Tab& t) {
   if (t.browser) {
+    t.browser->GetHost()->CloseDevTools();  // its window goes with the tab
     t.browser->GetHost()->CloseBrowser(true);
   } else if (t.container) {
     XDestroyWindow(g_dpy, t.container);
@@ -1415,6 +1535,7 @@ std::string JarName(CefRefPtr<CefDictionaryValue> c) {
 }
 
 void HandleLine(const std::string& line);
+void ForceQuit();
 
 // Attaching looks for the window whose title Firefox has set to a marker.
 // Title changes reach the X server asynchronously, so retry for a while.
@@ -1482,11 +1603,25 @@ void HandleLine(const std::string& line) {
   if (cmd == "quit") {
     if (g_quitting) return;
     g_quitting = true;
+    // A browser that never finishes closing must not keep the host (and
+    // Chromium's processes) running after the browser has gone.
+    CefPostDelayedTask(TID_UI, base::BindOnce(&ForceQuit), 8000);
     if (g_tabs.empty()) {
-      CefQuitMessageLoop();
+      MaybeFinishQuit();
     } else {
       for (auto& [tid, t] : g_tabs) CloseTab(t);
     }
+    return;
+  }
+  if (cmd == "downloads") {
+    // The folder Firefox downloads to. Only a full path makes sense here.
+    const std::string dir = c->GetString("dir");
+    if (!dir.empty() && dir[0] == '/') g_download_dir = dir;
+    return;
+  }
+  if (cmd == "download-cancel") {
+    auto dl = g_download_callbacks.find(static_cast<uint32_t>(c->GetInt("dl")));
+    if (dl != g_download_callbacks.end()) dl->second->Cancel();
     return;
   }
   if (cmd == "unfocus") {
@@ -1695,6 +1830,8 @@ void HandleLine(const std::string& line) {
     }
   } else if (cmd == "stop") {
     b->StopLoad();
+  } else if (cmd == "devtools") {
+    ShowDevToolsFor(b);
   } else if (cmd == "zoom") {
     b->GetHost()->SetZoomLevel(c->GetDouble("level"));
     // Make the embedded view re-layout and repaint at the new zoom now.
@@ -1840,6 +1977,16 @@ std::string MakeRamRoot() {
                          "(may be on disk; still deleted on exit)\n", buf.data());
   }
   return std::string(buf.data());
+}
+
+// Quitting didn't finish in time (see "quit"). Leave anyway, tidily enough:
+// the profile folder goes, and the exit code says this wasn't a clean exit.
+void ForceQuit() {
+  std::fprintf(stderr, "chromium_host: quit didn't finish; exiting anyway\n");
+  RemoveTree(g_ram_root);
+  std::fflush(stdout);
+  std::fflush(stderr);
+  _exit(3);
 }
 
 int XErrorHandlerImpl(Display*, XErrorEvent*) {

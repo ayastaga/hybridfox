@@ -40,7 +40,7 @@ const SEPARATE_PREF = "hybrid.separateSites";
 // Commands that never wait behind queued tab commands.
 const BYPASS = new Set([
   ...COOKIE_CMDS, "attach", "detach", "quit", "unfocus", "dialog-reply", "permission-reply", "private-end",
-  "classified", "protection-reset", "bridge-mode",
+  "classified", "protection-reset", "bridge-mode", "downloads", "download-cancel",
 ]);
 
 const windows = new Map(); // winId -> { window, handler, isPrivate, marker, markerTimer }
@@ -74,6 +74,12 @@ class Engine {
     this.restarts = 0;
     // sandboxState() callers waiting for the first "ready".
     this.readyWaiters = [];
+    // Stopping an engine no tab uses (see noteTabs).
+    this.idleTimer = null;
+    this.idleStopping = false; // we asked it to quit for being idle
+    // Jars only this process holds (separate sites', containers'): their
+    // sign-ins would go with it, so it is kept running while it has any.
+    this.heldJars = new Set();
   }
 
   get available() {
@@ -81,7 +87,9 @@ class Engine {
   }
 
   canSend(obj) {
-    if (!this.proc || !this.ready) return false;
+    // A process told to stop for being idle takes nothing more: what is
+    // sent meanwhile waits for the one started in its place (onExit).
+    if (!this.proc || !this.ready || this.idleStopping) return false;
     if (BYPASS.has(obj.cmd)) return true;
     if (obj.win !== undefined && !this.attached.has(obj.win)) return false;
     // Separate-site jars aren't mirrored, so there is nothing to wait for.
@@ -96,7 +104,16 @@ class Engine {
 
   send(obj) {
     if (this.failure) return;
-    this.start();
+    // Only a new tab starts an engine. Everything else is for a process
+    // that is running or starting; with neither, there is nobody to tell
+    // (and telling would start one just to hear, say, "unfocus").
+    if (obj.cmd === "create") {
+      this.start();
+      const jar = obj.jar || "normal";
+      if (!Object.hasOwn(this.jars, jar)) this.heldJars.add(jar);
+    } else if (!this.proc && !this.starting) {
+      return;
+    }
     // Keep tab commands in order: once one is queued, later ones queue too.
     if (this.canSend(obj) && (BYPASS.has(obj.cmd) || this.pending.length === 0)) {
       this.write(obj);
@@ -179,6 +196,36 @@ class Engine {
         done();
       }
     }
+    this.idleStopping = false;
+    this.heldJars.clear();
+    clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+  }
+
+  // Called whenever this engine's tabs change. An engine costs a few
+  // hundred MB whether or not a tab uses it, so one that has had no tab for
+  // IDLE_MS is stopped, and started again by the next tab that wants it
+  // (as on first use: Firefox's cookies are mirrored in afresh).
+  noteTabs() {
+    clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+    if (!IDLE_MS || !this.proc || this.quitting || hasTabs(this.name)) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      this.stopIfIdle();
+    }, IDLE_MS);
+  }
+
+  stopIfIdle() {
+    if (!this.proc || !this.ready || this.quitting || shuttingDown || hasTabs(this.name)) return;
+    if (this.heldJars.size) {
+      debug(`${this.info.label} engine is idle but holds separate sign-ins (${[...this.heldJars].join(", ")}); kept running`);
+      return;
+    }
+    log(`${this.info.label} engine has had no tabs for ${IDLE_MS / 1000} s; stopping it`);
+    this.quitting = true;
+    this.idleStopping = true;
+    this.write({ cmd: "quit" });
   }
 
   // The process exited. Expected when we asked it to quit or Firefox is
@@ -188,8 +235,20 @@ class Engine {
   // MAX_CRASHES within CRASH_WINDOW_MS, give up and mark its tabs dead.
   onExit(exitCode) {
     const expected = this.quitting || shuttingDown;
+    // Stopped for being idle, and a tab was opened while it was stopping:
+    // its commands are in the queue, for the process started now.
+    const waiting = this.idleStopping ? this.pending.filter(o => !BYPASS.has(o.cmd)) : [];
     this.reset();
-    if (expected || this.failure) return;
+    if (expected || this.failure) {
+      if (waiting.some(o => o.cmd === "create") && !shuttingDown && !this.failure && windows.size) {
+        this.pending = waiting;
+        for (const o of waiting) {
+          if (o.cmd === "create" && !Object.hasOwn(this.jars, o.jar || "normal")) this.heldJars.add(o.jar);
+        }
+        this.start();
+      }
+      return;
+    }
     const now = Date.now();
     this.crashes = this.crashes.filter(t => now - t < CRASH_WINDOW_MS);
     this.crashes.push(now);
@@ -234,6 +293,42 @@ class Engine {
 
 const MAX_CRASHES = 3;
 const CRASH_WINDOW_MS = 2 * 60 * 1000;
+
+// How long an engine may run without a tab before it is stopped.
+// HYBRID_ENGINE_IDLE_SECS sets it; 0 never stops one.
+const IDLE_MS = (() => {
+  const set = env.get("HYBRID_ENGINE_IDLE_SECS");
+  const secs = set === "" ? 300 : Number(set);
+  return Number.isFinite(secs) && secs >= 0 ? secs * 1000 : 300 * 1000;
+})();
+
+function hasTabs(engineName) {
+  for (const owner of tabOwner.values()) if (owner.engine === engineName) return true;
+  return false;
+}
+
+// The folder Firefox saves downloads to, for the engines to save theirs in.
+function downloadsDir() {
+  try {
+    const where = Services.prefs.getIntPref("browser.download.folderList", 1);
+    if (where === 2) {
+      try {
+        return Services.prefs.getComplexValue("browser.download.dir", Ci.nsIFile).path;
+      } catch (e) {
+        const dir = Services.prefs.getStringPref("browser.download.dir", "");
+        if (dir) return dir;
+      }
+    }
+    return Services.dirsvc.get(where === 0 ? "Desk" : "DfltDwnld", Ci.nsIFile).path;
+  } catch (e) {
+    return ""; // the engine then uses the user's Downloads folder
+  }
+}
+
+function tellDownloadsDir(engine) {
+  const dir = downloadsDir();
+  if (dir && engine.proc && engine.ready) engine.write({ cmd: "downloads", dir });
+}
 
 const engines = Object.fromEntries(Object.keys(ENGINES).map(n => [n, new Engine(n)]));
 
@@ -337,8 +432,10 @@ function onEngineLine(engine, line) {
       CookieSync.start(engine, "normal");
       if ([...windows.values()].some(w => w.isPrivate)) CookieSync.start(engine, "private");
       engine.write({ cmd: "bridge-mode", extensions: Bridge.active });
+      tellDownloadsDir(engine);
       for (const winId of windows.keys()) engine.attach(winId);
       engine.flush();
+      engine.noteTabs(); // started, and perhaps never given a tab
       return;
     case "attached": {
       engine.attaching.delete(ev.win);
@@ -395,16 +492,30 @@ function onEngineLine(engine, line) {
       break; // also delivered to the tab's window below
     case "jar-ended":
       log(`${engine.info.label} forgot separate jar`, ev.jar);
+      engine.heldJars.delete(ev.jar);
+      engine.noteTabs();
       return;
     case "private-ended":
+      for (const jar of [...engine.heldJars]) if (jar.startsWith("private-")) engine.heldJars.delete(jar);
+      engine.noteTabs();
+      return;
     case "focused":
     case "unfocused":
       return;
+    case "download": {
+      // Shown in the window of the tab that started it; a download whose
+      // tab has gone (or never had one) is shown in any window.
+      const owner = tabOwner.get(ev.id);
+      const winId = owner ? owner.winId : windows.keys().next().value;
+      if (winId !== undefined) deliver(winId, ev);
+      return;
+    }
     case "popup": {
       // A popup belongs to its opener's window.
       const owner = tabOwner.get(ev.opener);
       if (!owner) return;
       tabOwner.set(ev.id, { winId: owner.winId, engine: engine.name });
+      engine.noteTabs();
       deliver(owner.winId, ev);
       return;
     }
@@ -412,7 +523,10 @@ function onEngineLine(engine, line) {
   if (ev.id !== undefined && tabOwner.has(ev.id)) {
     const owner = tabOwner.get(ev.id);
     deliver(owner.winId, ev);
-    if (ev.event === "closed") tabOwner.delete(ev.id);
+    if (ev.event === "closed") {
+      tabOwner.delete(ev.id);
+      engine.noteTabs();
+    }
   }
 }
 
@@ -808,7 +922,10 @@ export const HybridHost = {
       if (entry.markerTimer) entry.window.clearInterval(entry.markerTimer);
     } catch (e) {}
     windows.delete(winId);
+    // The window's tabs went with it (the engines close theirs on "detach").
+    for (const [id, owner] of tabOwner) if (owner.winId === winId) tabOwner.delete(id);
     for (const engine of Object.values(engines)) {
+      engine.noteTabs();
       engine.pending = engine.pending.filter(o => o.win !== winId);
       engine.attached.delete(winId);
       engine.attaching.delete(winId);
@@ -845,11 +962,14 @@ export const HybridHost = {
   allocTabId(winId, engine) {
     const id = nextTabId++;
     tabOwner.set(id, { winId, engine });
+    engines[engine]?.noteTabs();
     return id;
   },
 
   releaseTab(id) {
+    const owner = tabOwner.get(id);
     tabOwner.delete(id);
+    if (owner) engines[owner.engine]?.noteTabs();
   },
 
   // ---- separate sites
@@ -917,6 +1037,8 @@ export const HybridHost = {
         sandbox: e.sandbox,
         noSandboxAccepted: ALLOW_NO_SANDBOX || acceptedNoSandbox.has(e.name),
         attached: [...e.attached],
+        heldJars: [...e.heldJars],
+        idleSecs: IDLE_MS / 1000,
         pending: e.pending.length,
         jars: e.jars,
       }])),
@@ -981,4 +1103,9 @@ Services.prefs.addObserver(SEPARATE_PREF, async () => {
       engine.send({ cmd: "jar-end", jar: "private-site:" + site });
     }
   }
+});
+
+// Firefox's download folder changed: the engines save into the new one.
+Services.prefs.addObserver("browser.download.", () => {
+  for (const engine of Object.values(engines)) tellDownloadsDir(engine);
 });

@@ -478,6 +478,83 @@ def test_third_party_cookies_are_refused(engine, start_host, site):
     assert "tp" not in names, f"a third-party cookie was kept: {names}"
 
 
+def test_downloads_are_saved_and_reported(engine, start_host, site, tmp_path):
+    """A download is saved into the folder the shell names (made if it
+    isn't there), under a name that stays inside it and never replaces a
+    file, and its start and end are reported with the tab that began it."""
+    import os
+    folder = tmp_path / "saved"
+    h = start_host(engine)
+    h.send(cmd="downloads", dir=str(folder))
+    h.create(1, site.url("/"))
+
+    def fetch(path, what):
+        h.mark()
+        h.send(cmd="navigate", id=1, url=site.url(path))
+        started = h.wait(lambda e: e["event"] == "download" and e["state"] == "started", 20, f"{what} to start")
+        ended = h.wait(lambda e: e["event"] == "download" and e["dl"] == started["dl"] and e["state"] != "started",
+                       20, f"{what} to end")
+        print(f"{engine}: {what}: {ended['state']} -> {ended.get('path')} (tab {ended.get('id')}, "
+              f"{ended.get('received')} bytes, {ended.get('reason', '')})")
+        assert ended["state"] == "done", ended
+        return started, ended
+
+    started, done = fetch("/download?name=report.txt", "an attachment")
+    assert started["path"] == done["path"] == str(folder / "report.txt"), (started, done)
+    assert done["id"] == 1 and done["name"] == "report.txt", done
+    assert (folder / "report.txt").read_text() == f"downloaded by {engine}\n"
+
+    # The same name again: the first file is kept.
+    _, again = fetch("/download?name=report.txt", "the same name again")
+    assert again["path"] == str(folder / "report (1).txt"), again
+    assert (folder / "report.txt").exists() and (folder / "report (1).txt").exists()
+
+    # A name that tries to climb out of the folder, and one that would hide.
+    _, sneaky = fetch("/download?name=..%2F..%2Fsneaky.txt", "a name with ../ in it")
+    assert os.path.dirname(sneaky["path"]) == str(folder), sneaky
+    assert not (tmp_path / "sneaky.txt").exists() and not (tmp_path.parent / "sneaky.txt").exists()
+    _, hidden = fetch("/download?name=.bashrc", "a dot-file name")
+    assert os.path.dirname(hidden["path"]) == str(folder) and not hidden["name"].startswith("."), hidden
+
+    # Not an attachment, but nothing an engine can show: downloaded too.
+    _, archive = fetch("/files/data.zip", "a file that can't be shown")
+    assert archive["name"].endswith(".zip") and os.path.getsize(archive["path"]) == 22, archive
+    print(f"{engine}: folder now holds {sorted(os.listdir(folder))}")
+
+    # The tab is where it was, and still loads pages.
+    site.reset()
+    h.send(cmd="navigate", id=1, url=site.url("/?after=downloads"))
+    site.wait_for(lambda e: e["path"] == "/" and e["query"] == "after=downloads", what="the tab loading a page")
+
+
+def test_engine_tools_open_and_close_with_the_host(engine, start_host, parent, site):
+    """"devtools" opens the engine's own inspector (Chromium's in a window
+    of its own; WebKit's may open inside the page's view). The tab keeps
+    working, and the host still exits cleanly with the tools open."""
+    def toplevels():
+        return len(parent.screen.root.query_tree().children)
+
+    h = start_host(engine)
+    h.create(1, site.url("/"))
+    time.sleep(0.5)
+    before = toplevels()
+    h.send(cmd="devtools", id=1)
+    deadline = time.time() + 15
+    while toplevels() <= before and time.time() < deadline:
+        time.sleep(0.25)
+    print(f"{engine}: top-level windows before {before}, after {toplevels()}")
+    assert h.proc.poll() is None, f"{engine} host exited with {h.proc.returncode} after devtools"
+    if engine == "blink":
+        assert toplevels() > before, "Chromium's DevTools window never appeared"
+    h.send(cmd="devtools", id=1)  # asked again while open: nothing breaks
+    site.reset()
+    h.send(cmd="navigate", id=1, url=site.url("/?after=devtools"))
+    site.wait_for(lambda e: e["path"] == "/" and e["query"] == "after=devtools", what="the inspected tab loading a page")
+    code = h.quit()
+    print(f"{engine}: exit code with the tools open: {code}")
+    assert code == 0, f"{engine} host exited with {code} with its tools open (3: it had to give up waiting)"
+
+
 # Commands no shell would send. Hosts must drop them and carry on: one that
 # falls over takes every tab of its engine with it.
 UNUSABLE_COMMANDS = [
@@ -502,7 +579,8 @@ UNUSABLE_COMMANDS = [
     '{"cmd":"separate-clear"}', '{"cmd":"separate-clear","private":"x"}',
     '{"cmd":"detach"}', '{"cmd":"detach","win":77}', '{"cmd":"unfocus","win":77}', '{"cmd":"unfocus","win":"x"}',
     '{"cmd":"bridge-mode"}', '{"cmd":"protection-reset","id":[]}', '{"cmd":"nonsense","id":1}',
-    '{"cmd":"focus","id":"1"}', '{"cmd":"hide"}',
+    '{"cmd":"focus","id":"1"}', '{"cmd":"hide"}', '{"cmd":"downloads"}', '{"cmd":"downloads","dir":"relative/path"}',
+    '{"cmd":"download-cancel"}', '{"cmd":"download-cancel","dl":"x"}', '{"cmd":"devtools"}', '{"cmd":"devtools","id":999}',
 ]
 
 # Well-formed commands, for mutated copies: a field dropped, or given a
@@ -530,6 +608,8 @@ COMMAND_SHAPES = [
     {"cmd": "detach", "win": 9},
     {"cmd": "attach", "win": 9, "marker": "no-window-has-this-title"},
     {"cmd": "bridge-mode", "extensions": True},
+    {"cmd": "downloads", "dir": "/tmp"},
+    {"cmd": "download-cancel", "dl": 9},
 ]
 OTHER_KINDS = [None, False, -1, 0, 7, 2.5, "x", [], {}]
 

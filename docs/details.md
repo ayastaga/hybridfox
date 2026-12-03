@@ -254,6 +254,46 @@ profile (so sign-in redirects through other sites keep working), and
 removing just that site's data in Firefox ("Forget About This Site") doesn't
 reach the separate profile; clearing all cookies does.
 
+**Downloads.** A file downloaded in a Blink or WebKit tab is fetched by
+that engine (it has the page's cookies) and saved into the folder Firefox
+saves its own downloads to. A bar on the tab says it is downloading, with
+*Cancel*, and then that it is there, with *Show in Folder*; the finished
+file is also listed among Firefox's downloads (the toolbar panel and the
+Library). A file with the same name is never replaced (`report (1).txt`),
+and a name a site sends can't put the file outside the folder or hide it.
+What an engine can't show is downloaded, whether or not the site marked it
+as an attachment.
+*Tests:* `test_downloads_are_saved_and_reported` (both engine hosts),
+`test_engine_download_lands_in_firefoxs_folder_and_list` (Blink). Untested:
+*Cancel*, a failed download, WebKit in the whole browser, a download begun
+in a popup, private windows.
+
+What it doesn't do: Firefox's "always ask where to save" isn't followed (the
+engines always save to the folder), downloads aren't checked by Safe
+Browsing as Firefox's own are, there is no progress in the bar, and a
+download isn't listed until it has finished. A link that opens a new tab
+only to download leaves that tab open and blank.
+
+**The engine's own developer tools.** Firefox's tools would inspect the
+blank page underneath an engine tab. *Open Chromium DevTools* / *Open WebKit
+Inspector* in the engine button's menu, or F12 or Ctrl+Shift+I on an engine
+tab, opens the engine's own for the page: Chromium's in a window of their
+own, WebKit's in a window or docked in the page.
+*Test:* `test_engine_tools_open_and_close_with_the_host` (both engine
+hosts: the host keeps working and exits cleanly with them open; for
+Chromium, that a window appears). Untested: the menu item and the keys, and
+anything inside the tools.
+
+**An engine nobody uses is stopped.** Each engine costs a few hundred MB
+while it runs (see [benchmarks.md](benchmarks.md)). Five minutes after its
+last tab has closed or moved to another engine, its process is stopped; the
+next tab that wants it starts it again, with Firefox's sign-ins, as on first
+use. It is kept running while it holds sign-ins that exist nowhere else: a
+separate site's, or a container's. `HYBRID_ENGINE_IDLE_SECS` sets the time
+in seconds; `0` never stops an engine.
+*Test:* `test_idle_engine_is_stopped_and_starts_again` (Blink). Untested:
+WebKit, and a tab opened in the moment the engine is stopping.
+
 **Crash recovery.** If an engine's process crashes, it is restarted and its
 tabs reopen where they were, still signed in. After 3 crashes in 2 minutes
 it is left stopped, and the engine button says so ("Blink · stopped").
@@ -379,6 +419,9 @@ but no test covers it for that engine.
 | Camera and microphone | Firefox's prompt | bar on the tab | bar on the tab |
 | Location, notifications, screen sharing | Firefox's prompt | refused | refused |
 | Crash recovery | (Firefox's) | yes | untested |
+| Downloads | Firefox's | into Firefox's folder and list | into Firefox's folder and list (list untested) |
+| Developer tools | Firefox's | Chromium DevTools | WebKit Inspector |
+| Stopped when no tab uses it | (never) | after 5 minutes | after 5 minutes (untested) |
 | Sandbox | Firefox's own | needs user namespaces or the setuid helper | where bubblewrap works |
 | Compared with the others | yes | yes | yes |
 | Uncaught errors listed | yes | yes | yes |
@@ -689,7 +732,8 @@ WebKit crash recovery, a real camera or microphone, and Fedora or Arch.
 - Firefox dialogs drawn inside the window (not separate popups) can end up
   behind a Chromium view.
 - No Chromium extensions, no Widevine DRM, no printing or find-in-page in
-  Chromium tabs yet. Downloads and file pickers use Chromium's defaults.
+  Chromium tabs yet. File pickers use Chromium's defaults. Downloads in
+  engine tabs have limits of their own; see "Downloads" above.
 - Firefox self-updates are disabled for this install. Use
   `./setup.sh --update` instead.
 - A cookie set inside a Blink tab reaches Firefox (and the other engines)

@@ -366,12 +366,15 @@ static void on_cookies_changed(WebKitCookieManager *m, gpointer user) {
   if (jar->sync_on) jar_poll(jar);
 }
 
+static void on_download_started(WebKitWebContext *context, WebKitDownload *d, gpointer u);
+
 static Jar *get_jar(const char *name) {
   Jar *jar = g_hash_table_lookup(jars, name);
   if (jar) return jar;
   jar = g_new0(Jar, 1);
   jar->name = g_strdup(name);
   jar->context = new_context();
+  g_signal_connect(jar->context, "download-started", G_CALLBACK(on_download_started), NULL);
   webkit_cookie_manager_set_accept_policy(jar_cookies(jar), WEBKIT_COOKIE_POLICY_ACCEPT_NO_THIRD_PARTY);
   g_signal_connect(jar_cookies(jar), "changed", G_CALLBACK(on_cookies_changed), jar);
   jar->snapshot = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)soup_cookie_free);
@@ -784,6 +787,111 @@ static gboolean media_request_of_tab(gpointer key, gpointer value, gpointer tab_
 
 static Tab *tab_for_view(WebKitWebView *v) { return g_object_get_data(G_OBJECT(v), "hybrid-tab"); }
 
+/* ------------------------------------------------------------ downloads -- */
+/* Each download is saved into the folder Firefox downloads to (the shell
+ * says which, with a "downloads" command; until then, the user's own
+ * Downloads folder) and reported to the shell, which shows it and lists it
+ * among Firefox's. */
+
+static char *download_dir;    /* from the shell */
+static GHashTable *downloads; /* number -> WebKitDownload*, while running */
+static int next_download = 1;
+
+static const char *downloads_folder(void) {
+  if (download_dir) return download_dir;
+  const char *d = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
+  return d ? d : g_get_home_dir();
+}
+
+/* Where a new file called |suggested| goes in |dir|. The name comes from a
+ * site: nothing in it may lead out of the folder or hide the file, and a
+ * file already there is never written over (" (1)", " (2)"... before the
+ * extension instead). */
+static char *free_path(const char *dir, const char *suggested) {
+  GString *name = g_string_new(suggested ? suggested : "");
+  for (gsize i = 0; i < name->len; i++)
+    if (name->str[i] == '/' || (unsigned char)name->str[i] < 0x20) name->str[i] = '_';
+  while (name->len && name->str[0] == '.') g_string_erase(name, 0, 1);
+  if (!name->len) g_string_assign(name, "download");
+  const char *dot = strrchr(name->str, '.');
+  gboolean has_ext = dot && dot != name->str;
+  char *stem = has_ext ? g_strndup(name->str, dot - name->str) : g_strdup(name->str);
+  char *ext = g_strdup(has_ext ? dot : "");
+  char *path = g_build_filename(dir, name->str, NULL);
+  for (int n = 1; n < 1000 && g_file_test(path, G_FILE_TEST_EXISTS); n++) {
+    g_free(path);
+    char *numbered = g_strdup_printf("%s (%d)%s", stem, n, ext);
+    path = g_build_filename(dir, numbered, NULL);
+    g_free(numbered);
+  }
+  g_free(stem);
+  g_free(ext);
+  g_string_free(name, TRUE);
+  return path;
+}
+
+static void emit_download(WebKitDownload *d, const char *state, const char *reason) {
+  /* Kept as id + 1, so that "none" is 0. */
+  int tab = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(d), "hybrid-tab")) - 1;
+  const char *path = g_object_get_data(G_OBJECT(d), "hybrid-path");
+  WebKitURIRequest *request = webkit_download_get_request(d);
+  WebKitURIResponse *response = webkit_download_get_response(d);
+  JsonBuilder *b = event("download", tab);
+  add_int(b, "dl", GPOINTER_TO_INT(g_object_get_data(G_OBJECT(d), "hybrid-dl")));
+  add_str(b, "state", state);
+  add_str(b, "url", request ? webkit_uri_request_get_uri(request) : "");
+  add_str(b, "path", path);
+  char *base = path ? g_path_get_basename(path) : NULL;
+  add_str(b, "name", base);
+  g_free(base);
+  add_str(b, "mime", response ? webkit_uri_response_get_mime_type(response) : "");
+  add_double(b, "received", (double)webkit_download_get_received_data_length(d));
+  add_double(b, "total", response ? (double)webkit_uri_response_get_content_length(response) : 0);
+  if (reason && *reason) add_str(b, "reason", reason);
+  emit(b);
+}
+
+static gboolean on_download_destination(WebKitDownload *d, gchar *suggested, gpointer u) {
+  const char *dir = downloads_folder();
+  g_mkdir_with_parents(dir, 0755); /* Firefox makes its folder on first use too */
+  char *path = free_path(dir, suggested);
+  char *uri = g_filename_to_uri(path, NULL, NULL);
+  if (!uri) {
+    g_free(path);
+    webkit_download_cancel(d);
+    return TRUE;
+  }
+  webkit_download_set_destination(d, uri);
+  g_free(uri);
+  g_object_set_data_full(G_OBJECT(d), "hybrid-path", path, g_free);
+  emit_download(d, "started", NULL);
+  return TRUE;
+}
+
+static void on_download_failed(WebKitDownload *d, GError *err, gpointer u) {
+  gboolean cancelled = err && g_error_matches(err, WEBKIT_DOWNLOAD_ERROR, WEBKIT_DOWNLOAD_ERROR_CANCELLED_BY_USER);
+  g_object_set_data(G_OBJECT(d), "hybrid-ended", GINT_TO_POINTER(1));
+  emit_download(d, cancelled ? "canceled" : "failed", err ? err->message : "");
+}
+
+static void on_download_finished(WebKitDownload *d, gpointer u) {
+  /* WebKit says "finished" after "failed" as well. */
+  if (!g_object_get_data(G_OBJECT(d), "hybrid-ended")) emit_download(d, "done", NULL);
+  g_hash_table_remove(downloads, g_object_get_data(G_OBJECT(d), "hybrid-dl"));
+}
+
+static void on_download_started(WebKitWebContext *context, WebKitDownload *d, gpointer u) {
+  int dl = next_download++;
+  WebKitWebView *v = webkit_download_get_web_view(d);
+  Tab *t = v ? tab_for_view(v) : NULL;
+  g_object_set_data(G_OBJECT(d), "hybrid-dl", GINT_TO_POINTER(dl));
+  g_object_set_data(G_OBJECT(d), "hybrid-tab", GINT_TO_POINTER(t ? t->id + 1 : 0));
+  g_hash_table_insert(downloads, GINT_TO_POINTER(dl), g_object_ref(d));
+  g_signal_connect(d, "decide-destination", G_CALLBACK(on_download_destination), NULL);
+  g_signal_connect(d, "failed", G_CALLBACK(on_download_failed), NULL);
+  g_signal_connect(d, "finished", G_CALLBACK(on_download_finished), NULL);
+}
+
 static void on_title(WebKitWebView *v, GParamSpec *p, gpointer u) {
   Tab *t = tab_for_view(v);
   if (!t) return;
@@ -939,6 +1047,18 @@ static void on_load_changed(WebKitWebView *v, WebKitLoadEvent ev, gpointer u) {
 
 static gboolean on_decide_policy(WebKitWebView *v, WebKitPolicyDecision *d, WebKitPolicyDecisionType type, gpointer u) {
   Tab *t = tab_for_view(v);
+  if (t && type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE) {
+    /* WebKit downloads what a site sends as an attachment, but drops a page
+     * load it can't show (an archive sent without that header, say). The
+     * other engines download those too. */
+    WebKitResponsePolicyDecision *r = WEBKIT_RESPONSE_POLICY_DECISION(d);
+    if (webkit_response_policy_decision_is_main_frame_main_resource(r) &&
+        !webkit_response_policy_decision_is_mime_type_supported(r)) {
+      webkit_policy_decision_download(d);
+      return TRUE;
+    }
+    return FALSE;
+  }
   if (!t || type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION || getenv("HYBRID_NO_PROTECTION")) return FALSE;
   WebKitNavigationAction *a = webkit_navigation_policy_decision_get_navigation_action(WEBKIT_NAVIGATION_POLICY_DECISION(d));
   const char *uri = webkit_uri_request_get_uri(webkit_navigation_action_get_request(a));
@@ -1040,6 +1160,7 @@ static gboolean on_key(GtkWidget *w, GdkEventKey *e, gpointer u) {
   else if (ctrl && alt && k == GDK_KEY_e) key = "ctrl+alt+e";
   else if (k == GDK_KEY_F6) key = "f6";
   else if (k == GDK_KEY_F5) key = shift ? "shift+f5" : "f5";
+  else if (k == GDK_KEY_F12 || (ctrl && shift && k == GDK_KEY_i)) key = "devtools";
   else if (ctrl && k == GDK_KEY_r) key = shift ? "ctrl+shift+r" : "ctrl+r";
   else if (ctrl && (k == GDK_KEY_equal || k == GDK_KEY_plus || k == GDK_KEY_KP_Add)) key = "zoom-in";
   else if (ctrl && (k == GDK_KEY_minus || k == GDK_KEY_KP_Subtract)) key = "zoom-out";
@@ -1055,6 +1176,8 @@ static void destroy_tab(Tab *t, gboolean notify) {
   if (focused_tab == t->id) focused_tab = -1;
   int id = t->id;
   g_hash_table_foreach_remove(media_requests, media_request_of_tab, GINT_TO_POINTER(id));
+  /* A signal the view still sends while it goes must not find this tab. */
+  if (t->view) g_object_set_data(G_OBJECT(t->view), "hybrid-tab", NULL);
   if (t->plug) gtk_widget_destroy(t->plug);
   if (t->container) {
     XDestroyWindow(dpy, t->container);
@@ -1082,6 +1205,8 @@ static void wire_view(Tab *t) {
   /* Camera and microphone for pages (getUserMedia); each use is asked of
    * Firefox, see on_permission_request. */
   webkit_settings_set_enable_media_stream(s, TRUE);
+  /* WebKit's own inspector, opened by the "devtools" command. */
+  webkit_settings_set_enable_developer_extras(s, TRUE);
   /* For tests: made-up devices, since a test machine has no camera. */
   if (getenv("HYBRID_WEBKIT_MOCK_CAPTURE")) webkit_settings_set_enable_mock_capture_devices(s, TRUE);
   g_signal_connect(t->view, "notify::title", G_CALLBACK(on_title), NULL);
@@ -1261,6 +1386,16 @@ static void handle_line(const char *line) {
     gtk_main_quit();
   } else if (!strcmp(cmd, "unfocus")) {
     focus_firefox(int_of(c, "win", -1));
+  } else if (!strcmp(cmd, "downloads")) {
+    /* The folder Firefox downloads to. Only a full path makes sense here. */
+    const char *dir = str_of(c, "dir", "");
+    if (g_path_is_absolute(dir)) {
+      g_free(download_dir);
+      download_dir = g_strdup(dir);
+    }
+  } else if (!strcmp(cmd, "download-cancel")) {
+    WebKitDownload *d = g_hash_table_lookup(downloads, GINT_TO_POINTER((int)int_of(c, "dl", 0)));
+    if (d) webkit_download_cancel(d);
   } else if (!strcmp(cmd, "cookies-replace")) {
     jar_replace(get_jar(jar_name(c)), array_of(c, "cookies"));
   } else if (!strcmp(cmd, "cookie-set")) {
@@ -1402,6 +1537,8 @@ static void handle_line(const char *line) {
     apply_zoom(t);
   } else if (!strcmp(cmd, "focus")) {
     focus_tab(t);
+  } else if (!strcmp(cmd, "devtools")) {
+    webkit_web_inspector_show(webkit_web_view_get_inspector(t->view));
   } else {
     log_msg("unknown command");
   }
@@ -1454,6 +1591,7 @@ int main(int argc, char **argv) {
   retired_jars = g_ptr_array_new();
   checks = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
   dialogs = g_hash_table_new(g_direct_hash, g_direct_equal);
+  downloads = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_object_unref);
   media_requests = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, media_request_free);
   inbuf = g_string_new(NULL);
 

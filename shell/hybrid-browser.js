@@ -163,6 +163,9 @@
       case "problem":
         if (h) addProblem(tab, ev);
         break;
+      case "download":
+        onDownload(tab, ev);
+        break;
       case "media":
         if (!h) break;
         h.media = { camera: !!ev.camera, microphone: !!ev.microphone };
@@ -1173,6 +1176,140 @@
     for (const entry of [...h.permissionBars.values()]) entry.drop();
   }
 
+  // ------------------------------------------------------------ downloads --
+  // A download in an engine tab is the engine's to fetch: it has the page's
+  // cookies and, for a form's answer, the request. It saves into the folder
+  // Firefox downloads to (HybridHost tells it which). Here it is shown: a
+  // bar on the tab while it runs and when it ends, and an entry among
+  // Firefox's own downloads once the file is there. Names and addresses
+  // come from a site and are only ever shown as text.
+  const DOWNLOAD_STATES = new Set(["started", "done", "failed", "canceled"]);
+  const DOWNLOAD_BAR_SECONDS = 15;
+  const downloads = new Map(); // "engine:number" -> entry, while it runs
+  const downloadLog = []; // the last few events, for tests
+
+  function clearDownloadBar(entry) {
+    try {
+      if (entry.bar?.parentNode) entry.box.removeNotification(entry.bar);
+    } catch (e) {}
+    entry.bar = null;
+  }
+
+  // One bar per download: a new one replaces the last. |seconds|: how long
+  // it stays (0: until the download ends).
+  async function showDownloadBar(entry, label, priority, buttons, seconds) {
+    clearDownloadBar(entry);
+    const state = entry.state;
+    try {
+      const bar = await entry.box.appendNotification(
+        `${entry.value}-${state}`,
+        { label, priority: entry.box[priority] },
+        buttons
+      );
+      if (entry.state !== state) {
+        // The download moved on while the bar was being made.
+        if (bar?.parentNode) entry.box.removeNotification(bar);
+        return;
+      }
+      entry.bar = bar;
+      // Firefox takes bars down when the tab's address changes, which the
+      // placeholder's does behind an engine page; these stay their time.
+      const ms = (seconds || 24 * 3600) * 1000;
+      bar.timeout = Date.now() + ms;
+      if (seconds) window.setTimeout(() => entry.bar === bar && clearDownloadBar(entry), ms);
+    } catch (e) {
+      log("could not show the download bar", e);
+    }
+  }
+
+  // The finished file, among Firefox's downloads (the toolbar panel, the
+  // Library): made as Firefox makes the entries it loads from a session.
+  async function listDownload(entry) {
+    try {
+      const { Downloads } = ChromeUtils.importESModule("resource://gre/modules/Downloads.sys.mjs");
+      const list = await Downloads.getList(isPrivate ? Downloads.PRIVATE : Downloads.PUBLIC);
+      const from = [entry.url, entry.page].find(u => /^https?:/i.test(u)) || "about:blank";
+      const properties = {
+        source: { url: from, isPrivate },
+        target: { path: entry.path },
+        startTime: new Date(entry.started),
+        succeeded: true,
+      };
+      if (entry.mime) properties.contentType = entry.mime;
+      const download = await Downloads.createDownload(properties);
+      await download.refresh(); // the file's size, and that it exists
+      await list.add(download);
+      entry.listed = true;
+    } catch (e) {
+      log("could not list the download among Firefox’s", e);
+    }
+  }
+
+  function revealFile(path) {
+    try {
+      const file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+      file.initWithPath(path);
+      file.reveal();
+    } catch (e) {
+      log("could not show the downloaded file", e);
+    }
+  }
+
+  function onDownload(tab, ev) {
+    if (!DOWNLOAD_STATES.has(ev.state) || !Number.isInteger(ev.dl)) return;
+    const text = (v, max) => (typeof v === "string" ? v.slice(0, max) : "");
+    const key = `${ev.engine}:${ev.dl}`;
+    let entry = downloads.get(key);
+    if (!entry) {
+      if (ev.state !== "started") return;
+      entry = {
+        value: `hybrid-download-${ev.engine}-${ev.dl}`,
+        // On the tab that started it, or the one being looked at.
+        box: gBrowser.getNotificationBox(tab?.linkedBrowser || gBrowser.selectedBrowser),
+        started: Date.now(),
+        page: tab?._hybrid?.url || "",
+        bar: null,
+      };
+      downloads.set(key, entry);
+    }
+    entry.state = ev.state;
+    entry.name = text(ev.name, 200) || entry.name || "file";
+    entry.path = text(ev.path, 4096) || entry.path || "";
+    entry.url = text(ev.url, 2000) || entry.url || "";
+    entry.mime = text(ev.mime, 100) || entry.mime || "";
+    downloadLog.push({ engine: ev.engine, dl: ev.dl, state: ev.state, name: entry.name, path: entry.path, url: entry.url });
+    if (downloadLog.length > 50) downloadLog.shift();
+    debug("download", ev.state, entry.name, entry.path);
+
+    if (ev.state === "started") {
+      showDownloadBar(entry, `Downloading ${entry.name} in this ${LABEL[ev.engine]} tab…`, "PRIORITY_INFO_MEDIUM", [
+        { label: "Cancel", accessKey: "C", callback: () => send(ev.engine, { cmd: "download-cancel", dl: ev.dl }) },
+      ], 0);
+      return;
+    }
+    downloads.delete(key);
+    if (ev.state === "done") {
+      listDownload(entry);
+      showDownloadBar(entry, `Downloaded ${entry.name}.`, "PRIORITY_INFO_MEDIUM", [
+        { label: "Show in Folder", accessKey: "S", callback: () => revealFile(entry.path) },
+      ], DOWNLOAD_BAR_SECONDS);
+    } else if (ev.state === "failed") {
+      showDownloadBar(entry, `${entry.name} couldn’t be downloaded.`, "PRIORITY_WARNING_MEDIUM", [], DOWNLOAD_BAR_SECONDS);
+    } else {
+      clearDownloadBar(entry);
+    }
+  }
+
+  // ------------------------------------------------------------- DevTools --
+  // Firefox's tools would inspect the blank placeholder. An engine page is
+  // inspected with its engine's own, in a window the engine opens.
+  const DEVTOOLS_LABEL = { blink: "Open Chromium DevTools", webkit: "Open WebKit Inspector" };
+  function openDevTools(tab) {
+    const h = tab?._hybrid;
+    if (h) send(h.engine, { cmd: "devtools", id: h.id });
+    return !!h;
+  }
+
   // -------------------------------------------------------- page problems --
   // What went wrong on each tab's page: errors nobody caught (kind "error")
   // and requests that failed or came back with an error status (kind
@@ -1685,6 +1822,16 @@
   problemsItem.setAttribute("label", "Page Problems…");
   problemsItem.addEventListener("command", () => showProblems(gBrowser.selectedTab));
   buttonMenu.append(problemsItem);
+  const devtoolsItem = document.createXULElement("menuitem");
+  devtoolsItem.id = "hybrid-devtools-item";
+  devtoolsItem.addEventListener("command", () => openDevTools(gBrowser.selectedTab));
+  buttonMenu.append(devtoolsItem);
+  buttonMenu.addEventListener("popupshowing", e => {
+    if (e.target !== buttonMenu) return;
+    const engine = gBrowser.selectedTab._hybrid?.engine;
+    devtoolsItem.hidden = !engine;
+    if (engine) devtoolsItem.setAttribute("label", DEVTOOLS_LABEL[engine]);
+  });
   engineButton.append(buttonMenu);
   (document.getElementById("urlbar-container") || gURLBar.textbox).after(engineButton);
 
@@ -1837,6 +1984,9 @@
       case "ctrl+alt+e":
         cycleEngine(gBrowser.selectedTab);
         break;
+      case "devtools":
+        openDevTools(gBrowser.selectedTab);
+        break;
     }
   }
 
@@ -1847,6 +1997,15 @@
         e.preventDefault();
         e.stopPropagation();
         cycleEngine(gBrowser.selectedTab);
+        return;
+      }
+      // F12 / Ctrl+Shift+I on an engine tab: the engine's tools, not
+      // Firefox's (which would open on the placeholder).
+      const tools = e.key === "F12" || (e.ctrlKey && e.shiftKey && !e.altKey && e.code === "KeyI");
+      if (tools && gBrowser.selectedTab._hybrid) {
+        e.preventDefault();
+        e.stopPropagation();
+        openDevTools(gBrowser.selectedTab);
       }
     },
     true
@@ -2101,6 +2260,13 @@
       setSeparate: (site, on) => setSeparate(site, on),
       separateSites: () => HybridHost.separateSites(),
       probe: (url, type) => probe({ id: gBrowser.selectedTab._hybrid?.id, url, type }),
+      // Downloads engines reported (the last 50 events), and the bars shown.
+      downloads: () => downloadLog.slice(),
+      downloadBars(index) {
+        const box = gBrowser.getNotificationBox(tabAt(index).linkedBrowser);
+        return box.allNotifications.map(n => n.getAttribute("value") || n.value || "").filter(v => v.startsWith("hybrid-download-"));
+      },
+      devtools: index => openDevTools(tabAt(index)),
       // Hand an engine's event reader a line, as if its process wrote it.
       engineLine: (engine, line) => HybridHost.testLine(engine, line),
       // What Firefox's protections say about a request (HybridPrivacy).

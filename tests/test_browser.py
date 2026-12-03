@@ -166,6 +166,114 @@ def test_unusable_engine_events_are_dropped(browser, site):
     browser.wait_tab(i, lambda t: "after=bad-events" in t["url"] and not t["loading"], what="tab following it")
 
 
+# ---------------------------------------------------------------- downloads --
+
+FIREFOX_DOWNLOADS = """
+const { Downloads } = ChromeUtils.importESModule('resource://gre/modules/Downloads.sys.mjs');
+Downloads.getList(Downloads.PUBLIC).then(list => list.getAll()).then(all => resolve(all.map(d => ({
+  path: d.target.path, succeeded: d.succeeded, exists: d.target.exists, size: d.target.size, from: d.source.url,
+}))));
+"""
+
+
+def test_engine_download_lands_in_firefoxs_folder_and_list(request, tmp_path, site):
+    """A download in a Blink tab is saved where Firefox saves its own, shown
+    on the tab, and listed among Firefox's downloads."""
+    for path in (FIREFOX, HOSTS["blink"]):
+        if not os.access(path, os.X_OK):
+            pytest.skip(f"not built: {path}")
+    folder = tmp_path / "saved"
+    b = Browser(tmp_path, request.node.name,
+                prefs=f'user_pref("browser.download.folderList", 2);\nuser_pref("browser.download.dir", "{folder}");\n')
+    site.reset()
+    try:
+        i = b.m.js("return HybridTest.openTab(arguments[0], 'blink')", site.url("/"))
+        b.wait_tab(i, lambda t: t["engine"] == "blink" and not t["loading"], what="Blink tab")
+        b.m.js("HybridTest.navigate(arguments[0], arguments[1])", i, site.url("/download?name=notes.txt"))
+        started = b.m.wait("return HybridTest.downloads().find(d => d.state === 'started')", what="the download to start")
+        done = b.m.wait("return HybridTest.downloads().find(d => d.state !== 'started')", what="the download to end")
+        print("download:", done, "- bars on the tab:", b.m.js("return HybridTest.downloadBars(arguments[0])", i))
+        assert done["state"] == "done" and done["dl"] == started["dl"], done
+        assert done["path"] == str(folder / "notes.txt"), done
+        assert (folder / "notes.txt").read_text() == "downloaded by blink\n"
+        deadline = time.time() + 15
+        while True:
+            listed = [d for d in b.m.js_async(FIREFOX_DOWNLOADS) if d["path"] == done["path"]]
+            if listed or time.time() > deadline:
+                break
+            time.sleep(0.5)
+        print("among Firefox's downloads:", listed)
+        assert listed and listed[0]["succeeded"], "the file isn't among Firefox's downloads"
+        assert listed[0]["from"] == site.url("/download?name=notes.txt"), listed
+        bars = b.m.js("return HybridTest.downloadBars(arguments[0])", i)
+        assert bars == [f"hybrid-download-blink-{done['dl']}-done"], bars
+    finally:
+        b.quit()
+
+
+# ------------------------------------------------------------- idle engines --
+
+def wait_blink_running(b, running, timeout=25, what=""):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        st = blink_state(b)
+        if bool(st["running"]) == running and (not running or st["ready"]):
+            return st
+        time.sleep(0.25)
+    raise AssertionError(f"Blink host still {'stopped' if running else 'running'} {what}: {blink_state(b)}")
+
+
+def test_idle_engine_is_stopped_and_starts_again(request, tmp_path, site):
+    """An engine no tab uses is stopped after a while (2 s here, 5 minutes
+    otherwise) and started by the next tab that wants it, signed in as
+    before. Looking at other tabs doesn't start it, and it isn't stopped
+    while it alone holds a separate site's sign-ins."""
+    b = start_browser(request, tmp_path, site, {"HYBRID_ENGINE_IDLE_SECS": "2"})
+    try:
+        b.m.js(ADD_COOKIE, "127.0.0.1", "session", "alice", {})
+        i = b.m.js("return HybridTest.openTab(arguments[0], 'blink')", site.url("/"))
+        assert site.wait_for(lambda e: e["path"] == "/" and e["engine"] == "blink")["user"] == "alice"
+        first = wait_blink_running(b, True)
+        assert first["idleSecs"] == 2, first
+
+        # Its only tab leaves: stopped, and not as a crash.
+        b.m.js("HybridTest.switchEngine('gecko', null, arguments[0])", i)
+        st = wait_blink_running(b, False, what="after its last tab left")
+        print("stopped for being idle:", {k: st[k] for k in ("running", "failure", "restarts", "crashes")})
+        assert st["failure"] is None and st["restarts"] == 0 and st["crashes"] == 0, st
+
+        # Opening and selecting other tabs leaves it stopped.
+        j = b.m.js("return HybridTest.openTab(arguments[0])", site.url("/?gecko=1"))
+        b.m.js("HybridTest.selectTab(arguments[0])", i)
+        b.m.js("HybridTest.selectTab(arguments[0])", j)
+        time.sleep(1.5)
+        assert not blink_state(b)["running"], "selecting a tab started the engine"
+
+        # The next Blink tab starts it again, with Firefox's sign-ins.
+        site.reset()
+        k = b.m.js("return HybridTest.openTab(arguments[0], 'blink')", site.url("/?again=1"))
+        view = site.wait_for(lambda e: e["engine"] == "blink" and e["query"] == "again=1", what="Blink tab after the restart")
+        second = wait_blink_running(b, True)
+        print("started again: pid", first["pid"], "->", second["pid"], "- page saw", view["user"])
+        assert view["user"] == "alice" and second["pid"] != first["pid"] and second["restarts"] == 0, (view, second)
+
+        # While it alone holds a separate site's sign-ins, it stays.
+        b.m.js("HybridTest.setSeparate('localhost', true)")
+        s = b.m.js("return HybridTest.openTab(arguments[0], 'blink')", "http://" + site.other + "/")
+        b.wait_tab(s, lambda t: t["jar"] == "site:localhost" and not t["loading"], what="separate site's tab")
+        b.m.js("HybridTest.switchEngine('gecko', null, arguments[0])", s)
+        b.m.js("HybridTest.switchEngine('gecko', null, arguments[0])", k)
+        time.sleep(5)
+        st = blink_state(b)
+        print("no tabs, but holding:", st["heldJars"], "- running:", st["running"])
+        assert st["running"] and st["heldJars"] == ["site:localhost"], st
+        # The site is shared again: nothing to hold, so it stops.
+        b.m.js("HybridTest.setSeparate('localhost', false)")
+        wait_blink_running(b, False, what="after the separate site was shared again")
+    finally:
+        b.quit()
+
+
 # --------------------------------------------------------- crash recovery --
 
 def blink_state(browser):

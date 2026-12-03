@@ -127,7 +127,9 @@ were within 6 MB of each other).
 | WebKit engine (webkit-host and its web processes) | 437 MB |
 
 Each engine adds about 440–450 MB, once, when its first tab opens; an
-engine is only started when a tab needs it.
+engine is only started when a tab needs it. Since these were measured,
+an engine is also stopped five minutes after its last tab has gone (not
+measured here).
 
 ## Not measured
 

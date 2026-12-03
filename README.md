@@ -21,6 +21,9 @@ HybridFox lets you switch the engine of the tab you're already on. Same window, 
 - **Compare a page across engines**: one command opens it in all three, as linked tabs; navigate or reload the one you're looking at and the others follow
 - **See what breaks where**: each tab lists its page's uncaught errors and failed requests, side by side per engine for a compared page
 - **Sandbox state shown**: the engine button says "no sandbox" while an engine runs without one, and the browser asks before the first tab that would run that way
+- **Downloads go where Firefox's go**: a file downloaded in a Blink or WebKit tab lands in Firefox's download folder and its downloads list
+- **Each engine's own developer tools**: F12 on a Blink or WebKit tab opens Chromium DevTools or the WebKit Inspector for that page
+- **Engines you aren't using are stopped**: an engine's process ends five minutes after its last tab, and starts again when a tab needs it
 - **Nothing left behind**: other engines keep no history or cache on disk; visits go into Firefox's history
 
 ## Status

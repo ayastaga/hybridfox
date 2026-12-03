@@ -269,6 +269,16 @@ asked.then(r => {
             return self.send("""<!doctype html><title>Third-party image</title>
 <body style="font:22px sans-serif;margin:30px"><h1>Third-party image</h1>
 <img src="http://%s/pixel.svg?from=third-party" width=16 height=16 alt="">""" % html.escape(via))
+        if u.path == "/download":
+            # A file sent as an attachment; says which engine fetched it.
+            # |name| goes into the header as it is, so a test can ask for
+            # a name that tries to leave the download folder.
+            body = "downloaded by %s\n" % engine_of(self.headers.get("User-Agent", ""))
+            return self.send(body, "application/octet-stream",
+                             headers=[("Content-Disposition", 'attachment; filename="%s"' % arg("name", "report.txt"))])
+        if u.path.startswith("/files/"):
+            # Something no engine can show, and not marked as an attachment.
+            return self.send(b"PK\x05\x06" + bytes(18), "application/zip")
         if u.path == "/tp-page":
             # An image from another site that sets a cookie there: a
             # third-party cookie. (SameSite=None is what lets a browser take
