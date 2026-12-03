@@ -3,6 +3,9 @@
 
   scripts/deps.py fetch               download what versions.json pins and isn't here yet
   scripts/deps.py update              move the pins to the latest stable releases, then fetch
+  scripts/deps.py update --esr        the same, with Firefox's Extended Support Release
+  scripts/deps.py update --release    ...or back to its ordinary releases
+  scripts/deps.py channel             print which of the two is pinned ("release" or "esr")
   scripts/deps.py fetch-test-addons   the extensions the browser tests install
                                       (uBlock Origin), into third_party/test-addons
 
@@ -10,11 +13,15 @@ versions.json records, per CPU, the exact Firefox archive with its SHA-256
 (from Mozilla's SHA256SUMS) and the exact CEF archive with its SHA-1 (from
 CEF's index.json). Every download is checked against it before unpacking, so
 a build is reproducible and a tampered or truncated file is refused.
+It also records the day the pins were last moved ("pinned"): a pinned
+Chromium gets no security fixes until they move again, and the browser says
+so when that day is long ago.
 
 Each unpacked folder gets a .pinned marker naming what was unpacked; fetch
 only downloads when the marker doesn't match the pin. A CEF change also wipes
 engine/build, because the engine host must be rebuilt against the new headers.
 """
+import datetime
 import hashlib
 import json
 import os
@@ -176,8 +183,13 @@ def version_key(cef_version):
     return tuple(int(x) for x in cef_version.split("+")[0].split("."))
 
 
-def update():
+def update(channel=None):
     v = load()
+    before = (v["firefox"]["version"], v["cef"]["version"])
+    # Firefox's channel stays what it was unless asked to change. On "esr"
+    # Firefox's own updater is left on (see setup.sh): ESR updates carry
+    # security fixes only, so they don't move the internals the shell uses.
+    channel = channel or v["firefox"].get("channel", "release")
     say("Finding the latest stable CEF build for every CPU")
     index = json.loads(get(CEF_CDN + "index.json"))
     per_arch = {}
@@ -198,9 +210,9 @@ def update():
                   for a in ARCHES},
     }
 
-    say("Finding the latest Firefox release")
+    say("Finding the latest Firefox " + ("Extended Support Release" if channel == "esr" else "release"))
     ff_version = json.loads(get("https://product-details.mozilla.org/1.0/firefox_versions.json"))[
-        "LATEST_FIREFOX_VERSION"]
+        "FIREFOX_ESR" if channel == "esr" else "LATEST_FIREFOX_VERSION"]
     sums = get(f"{FF_RELEASES}{ff_version}/SHA256SUMS").decode()
     files = {}
     for a, (_, ff_plat) in ARCHES.items():
@@ -213,7 +225,10 @@ def update():
                 break
         if not found:
             die(f"Firefox {ff_version} has no en-US build for {ff_plat}")
-    v["firefox"] = {"version": ff_version, "files": files}
+    v["firefox"] = {"version": ff_version, "channel": channel, "files": files}
+    if (ff_version, cef_version) != before or not v.get("pinned"):
+        v["pinned"] = datetime.date.today().isoformat()
+    v = {"pinned": v["pinned"], **{k: x for k, x in v.items() if k != "pinned"}}
 
     with open(VERSIONS, "w") as f:
         json.dump(v, f, indent=2)
@@ -227,7 +242,10 @@ if __name__ == "__main__":
     if cmd == "fetch":
         fetch()
     elif cmd == "update":
-        update()
+        flags = sys.argv[2:]
+        update("esr" if "--esr" in flags else "release" if "--release" in flags else None)
+    elif cmd == "channel":
+        print(load()["firefox"].get("channel", "release"))
     elif cmd == "fetch-test-addons":
         fetch_test_addons()
     else:

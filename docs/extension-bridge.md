@@ -86,6 +86,28 @@ requests checked in parallel. Firefox's own checks (no extension) cost
 nothing measurable once their per-site answers are cached. On real news
 sites the difference disappears in network time.
 
+## Since this was measured
+
+The matrix above is from the run it names. Three things have changed in the
+code since, and none has been measured yet: run
+`python3 scripts/bridge_matrix.py` again before relying on them.
+
+- **Privacy headers.** The probe now reads back the `DNT` and `Sec-GPC`
+  headers its (never sent) Firefox request ended up with, and the engine
+  puts them on its own request. Firefox's own Do Not Track and Global
+  Privacy Control settings are sent on every Chromium request regardless of
+  extensions. Whether this changes the Privacy Badger row depends on
+  whether it adds its headers to a request from a tab it never saw load:
+  expect not.
+- **Page loads, as an experiment.** With `HYBRID_PROBE_NAVIGATIONS=1` the
+  bridge also asks extensions about page loads, with a request of type
+  "document" that has no tab behind it. An extension that acts on any
+  `main_frame` request (ClearURLs) may then clean a Blink tab's address;
+  one that needs the tab (uBlock Origin's per-site switch, Privacy Badger)
+  won't see one. Off by default: unmeasured, and a wrong answer here stops
+  a page from loading at all.
+- **WebKit** still has no bridge.
+
 ## Limits, and why
 
 - **Page loads aren't asked.** The bridge asks about the requests a page

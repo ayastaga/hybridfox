@@ -141,6 +141,10 @@ class Host:
         # Camera/microphone requests, which Firefox answers in the browser:
         # return True (allow), False (refuse) or None (leave unanswered).
         self.on_permission = lambda ev: False
+        # HTTP sign-in requests, which Firefox asks the user about: return
+        # (user, password), None to cancel, or "wait" to leave it unanswered.
+        self.on_auth = lambda ev: None
+        self.next_eval = 1
         full_env = host_env(env)
         self.log = open(log_path, "w")
         self.proc = subprocess.Popen(
@@ -168,6 +172,11 @@ class Host:
                 allow = self.on_permission(ev)
                 if allow is not None:
                     self.send(cmd="permission-reply", req=ev["req"], allow=bool(allow))
+            if ev.get("event") == "auth":
+                cred = self.on_auth(ev)
+                if cred != "wait":
+                    user, password = cred or ("", "")
+                    self.send(cmd="auth-reply", req=ev["req"], ok=cred is not None, user=user, password=password)
             with self.cond:
                 self.events.append(ev)
                 self.cond.notify_all()
@@ -215,6 +224,14 @@ class Host:
     def wait_loaded(self, tab_id, timeout=30):
         return self.wait(lambda e: e.get("event") == "loading" and e.get("id") == tab_id and not e["loading"],
                          timeout, f"tab {tab_id} to finish loading")
+
+    def eval(self, tab_id, code, timeout=10, gesture=False):
+        """Run |code| (an expression) in the tab's page; (ok, value)."""
+        req = self.next_eval
+        self.next_eval += 1
+        self.send(cmd="eval", id=tab_id, req=req, code=code, gesture=gesture)
+        ev = self.wait(lambda e: e.get("event") == "eval-result" and e.get("req") == req, timeout, f"eval {req}")
+        return ev["ok"], (json.loads(ev["json"]) if ev["ok"] else None)
 
     def cookies(self, jar="normal"):
         self.mark()

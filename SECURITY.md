@@ -34,9 +34,11 @@ These are documented limits, not reports waiting to be made. Details are in
 [docs/details.md](docs/details.md).
 
 - **Engine updates don't arrive by themselves.** The Firefox and Chromium
-  builds are pinned and Firefox's updater is off. Security fixes reach an
-  install when the pins move and `./setup.sh --update` is run. WebKitGTK is
-  your distribution's and updates with it.
+  builds are pinned and Firefox's updater is off (unless the install was
+  set up with `./setup.sh --esr`). Security fixes reach an install when the
+  pins move and `./setup.sh --update` is run; the browser says so when the
+  pins are more than five weeks old. WebKitGTK is your distribution's and
+  updates with it.
 - **An engine's sandbox is only on where the system allows one.** The engine
   button says "no sandbox" otherwise, and the browser asks before the first
   such tab.
@@ -47,5 +49,10 @@ These are documented limits, not reports waiting to be made. Details are in
 - **The engine hosts run with your user's rights**, like Firefox. The
   protocol between them and Firefox is not a security boundary; what pages
   put into it (addresses, titles, messages) is treated as untrusted.
+- **Scripts the shell runs in pages.** To compare layouts, keep the scroll
+  position and fill a saved login, the shell runs its own scripts in engine
+  pages and reads their answers. The answers are the page's to shape and
+  are treated as such. A saved password goes only into a page whose origin
+  is the login's, when you ask, and is never written to the debug log.
 - **Only request filtering by extensions reaches Blink tabs**, and none
   reaches WebKit tabs. See [docs/extension-bridge.md](docs/extension-bridge.md).

@@ -62,7 +62,12 @@ and Arch package names are given but those systems are untested.
 `./hybridfox --debug` also prints every message between Firefox and the
 engines to the terminal. `./setup.sh --update` moves the pins in
 `versions.json` to the latest Firefox and CEF releases, downloads and checks
-them, and rebuilds.
+them, and rebuilds. `./setup.sh --esr` does the same with Firefox's Extended
+Support Release and leaves Firefox's own updater on: ESR updates are
+security fixes only, come from Mozilla, and don't move the internals the
+shell depends on (`--release` goes back). Untested: HybridFox on an ESR
+build, and that Firefox's updater leaves the files `setup.sh` adds in
+place; run the tests after switching.
 
 Your profile lives in `~/.local/share/hybridfox/`, separate from your normal
 Firefox and Chrome profiles. (Earlier versions, called "Hybrid Browser", used
@@ -94,12 +99,25 @@ depend on what the system allows.
 
 **Chromium's sandbox** needs unprivileged user namespaces. Ubuntu 23.10 and later
 restrict them, and the launcher then warns that Chromium tabs run without the
-sandbox. To enable it, run once (paths are printed in the warning):
+sandbox. To enable it, run once:
+
+```bash
+sudo scripts/apparmor.sh install
+```
+
+That installs an AppArmor profile for the engine host that asks for user
+namespaces and confines nothing, which is how those systems allow their own
+browsers (`scripts/apparmor.sh print` shows it, `remove` takes it out). The
+`.deb` installs it for you. On a system that restricts user namespaces
+without AppArmor 4, the older way still works (paths are printed in the
+warning):
 
 ```bash
 sudo chown root:root engine/build/out/chrome-sandbox
 sudo chmod 4755 engine/build/out/chrome-sandbox
 ```
+
+Untested: the profile (the tests run where it isn't installed).
 
 **WebKit's sandbox** runs each page's process inside bubblewrap (`bwrap`,
 installed with WebKitGTK). WebKitGTK leaves it off unless asked, and once
@@ -146,8 +164,9 @@ suite with WebKit's sandbox where it works, set
 
 - **Switch the current tab's engine:** click the engine button next to the
   address bar (**Gecko**, **Blink** or **WebKit**) and pick an engine, or press
-  **Ctrl+Alt+E** to cycle Gecko → Blink → WebKit. The page reloads in the
-  chosen engine.
+  **Ctrl+Alt+E** to go between Gecko and Blink (WebKit, which is for
+  comparing, is chosen from the menu). The page reloads in the chosen
+  engine, scrolled to where it was.
 - **Switch any tab:** right-click it and use *Tab Engine*.
 - **Open a link with another engine:** right-click the link and choose *Open
   Link in New Blink Tab* or *Open Link in New WebKit Tab*.
@@ -300,6 +319,140 @@ it is left stopped, and the engine button says so ("Blink · stopped").
 *Tests:* `test_engine_crash_reopens_tabs`,
 `test_engine_gives_up_after_three_crashes`.
 
+**Rules in both directions.** A site's rule also applies to a tab that is
+already on another engine: typing (or opening a bookmark for) a site whose
+rule names another engine moves the tab there. And a tab that is on an
+engine *because of* a site's rule goes back to Gecko when another site's
+address is typed in it, so one site that needs Chromium doesn't leave the
+tab in Chromium for everything after. A tab you put on an engine yourself
+stays there, links followed inside a page stay with the page (sign-in
+redirects depend on it), and compared tabs never move.
+*Test:* `test_site_rules_work_in_both_directions`.
+
+**The offer of a rule.** The second time you switch the same site to
+Chromium by hand, a bar offers to always open it that way (*Always*, or
+*Don't Ask for This Site*). The counts live in a pref (`hybrid.switchCounts`,
+the 50 most recent sites) and are never kept for private windows.
+*Test:* `test_repeated_manual_switches_offer_a_rule`.
+
+**Identifying as Chrome.** Many sites that turn Firefox away only look at
+its name. For those there is something cheaper than another engine: the
+bar that offers Chromium offers *Identify as Chrome* first, and Firefox
+then tells that site (and only that site) that it is Chrome. The page stays
+a Gecko tab, with your extensions, containers and saved logins. The engine
+button reads "Gecko · as Chrome"; the tab's menu has *Identify as Chrome on
+example.com* to turn it off, and the sites are listed in *Engines and Site
+Rules…*. In a private window the choice lasts for the tab and isn't
+recorded. It changes what Firefox calls itself, not what it can do: a site
+that really needs something only Chromium has still needs Chromium.
+*Test:* `test_firefox_can_identify_as_chrome_for_one_site`. Untested: the
+tab menu item, private windows.
+
+**"This page needs something only Chromium has."** A page in a Gecko tab
+that fails with an error naming an API only Chromium has (WebUSB, Web
+Serial, WebHID, Web Bluetooth, the file-system pickers, EyeDropper,
+Document Picture-in-Picture, local fonts) gets the offer of Chromium's
+engine, without *Identify as Chrome*, which wouldn't add the API. Whether
+each of those works in an engine tab is a separate question: see
+`tests/test_spikes.py`.
+*Test:* `test_page_using_a_chromium_only_feature_gets_the_offer`.
+
+**Find in page.** Ctrl+F on an engine tab (or *Find in Page…* in the engine
+button's menu) opens a small find bar under the page; the engine does the
+finding and the bar says how many matches there are (Chromium also says
+which one is selected). Enter and Shift+Enter, F3 and Ctrl+G move between
+them; Esc closes it.
+*Tests:* `test_find_counts_matches` (both engine hosts),
+`test_find_bar_searches_the_engine_page` (Blink). Untested: the keys, and
+WebKit in the whole browser.
+
+**Printing.** Ctrl+P on an engine tab (or *Print…* in the menu) has the
+engine write the page out as a PDF, which Firefox opens in a tab beside it
+with its print dialog: Firefox's printers and settings. The PDF is a
+temporary file, deleted when that tab closes.
+*Tests:* `test_page_is_written_as_a_pdf` (both engine hosts; skipped for
+WebKit where GTK can't print to a file),
+`test_print_opens_the_page_as_a_pdf_in_firefox` (Blink). Untested: the
+print dialog itself.
+
+**HTTP sign-in.** A site or proxy that asks for a name and password (HTTP
+authentication) in an engine tab is answered through Firefox's own prompt on
+the tab. What the site says about itself is shown as text and cut short.
+*Tests:* `test_http_sign_in_is_asked_and_answered`,
+`test_http_sign_in_can_be_declined` (both engine hosts),
+`test_sign_in_prompt_hides_the_view_until_answered` (Blink). Untested:
+typing into the prompt, proxies. Not done: offering a saved login in the
+prompt, client certificates.
+
+**A page is asked before it is left.** Switching a tab's engine closes the
+page's view. The view is now closed the way a person closes a page: a page
+with unsaved work that asks "leave this page?" gets to ask, in Firefox's
+prompt, and choosing to stay leaves the tab where it was. (As in any
+browser, a page may only ask once you have done something in it.) Closing
+the tab itself still doesn't ask.
+*Tests:* `test_page_without_objection_closes_when_asked`,
+`test_page_is_asked_before_its_view_closes` (both engine hosts),
+`test_page_is_asked_before_the_tab_leaves_its_engine` (Blink).
+
+**The scroll position is kept** when you switch a tab's engine yourself: the
+page reloads in the new engine and scrolls to the same share of its height.
+*Test:* `test_scroll_position_survives_a_switch_made_by_hand`.
+
+**Saved logins.** Firefox's password manager can't reach into an engine's
+page. *Fill Saved Login* in the engine button's menu lists the logins
+Firefox has saved for exactly the page's origin and fills the one you pick:
+into the page itself, never a frame, and only if the page is still on that
+origin when the filling runs. Nothing is filled without being asked for.
+*Test:* `test_saved_login_is_filled_only_into_its_own_page` (Blink).
+Untested: the menu, WebKit. Not done: saving a new login from an engine tab.
+
+**Engines and Site Rules….** One panel (engine button's menu) for what is
+otherwise only reachable a tab at a time: each engine's version, whether it
+is running and sandboxed, how long ago this install's builds were pinned,
+and the lists of sites with an engine rule, with separate sign-ins and
+where Firefox identifies as Chrome, each with *Remove*.
+*Test:* `test_status_panel_lists_engines_and_what_sites_were_told`.
+
+**Old pins are said.** A pinned Chromium gets no security fixes until the
+pins move. `versions.json` records the day they last did; after 35 days
+(`HYBRID_PIN_MAX_DAYS`) the engine button reads "Blink · outdated", the
+first Chromium tab of a window gets a bar saying so, and the panel says how
+to update. Nothing is fetched to find this out.
+*Test:* `test_old_pins_are_said`.
+
+**Firefox's privacy signals.** If Firefox is set to send Do Not Track or
+Global Privacy Control, Chromium tabs' requests carry them too.
+*Tests:* `test_privacy_headers_go_on_every_request` (Blink host),
+`test_firefoxs_privacy_signals_go_out_from_chromium_tabs`. WebKitGTK has no
+way to add a header to every request, so WebKit tabs don't.
+
+**Keeping Chromium's site storage.** By default nothing Chromium stores for
+a site outlives the browser (see "No Chromium traces on disk"), so a site
+that keeps its sign-in in site storage, not cookies, asks again every
+session. *Keep Chromium's site storage between sessions* in the panel
+(pref `hybrid.keepEngineData`) keeps Chromium's shared profile in
+`~/.local/share/hybridfox/chromium` from the next time the engine starts.
+Clearing cookies and site data in Firefox clears it too (open pages at
+once, the rest when the engine next starts), and the setting is ignored
+while Firefox is set to clear site data when it closes. Cookies are still
+Firefox's; separate sites', containers' and private windows' profiles stay
+in memory.
+*Tests:* `test_site_storage_is_kept_only_when_asked_and_can_be_cleared`
+(Blink host), `test_chromium_site_storage_is_kept_when_asked`. Untested:
+clearing from Firefox's own dialog, the checkbox.
+
+**Restored tabs wait.** After a restart, an engine tab that isn't the one in
+front is restored like Firefox's own: when you first open it. Its engine
+isn't started, and its page isn't loaded, for a tab you may never look at.
+*Test:* `test_restored_engine_tabs_wait_until_looked_at` (skipped where
+Firefox doesn't restore the session under test).
+
+**Firefox's dialogs come to the front.** A dialog Firefox draws inside the
+window (a tab's prompt, a dialog over the whole window) would be behind an
+engine's view, which is a window of its own on top of the page area. The
+view now hides while one is open.
+*Test:* `test_sign_in_prompt_hides_the_view_until_answered`.
+
 **Same size as Gecko tabs.** Engines render at Firefox's scale, and
 Ctrl+Plus, Ctrl+Minus and Ctrl+0 zoom engine pages using Firefox's zoom
 steps (the engine button shows the level, e.g. "Blink 110%").
@@ -379,6 +532,25 @@ error message is shown as text, never as markup.
 `test_problem_text_is_never_markup`. Untested: opening the panel from the
 menu, and how it looks.
 
+**Compare Layout….** For a compared page, the same script measures every
+element's box in each engine and the panel lists the elements whose size
+differs, largest difference first, each with its box per engine and a
+*Show* button that scrolls to the element in every compared tab and
+outlines it for a moment. Elements that are the same size but sit somewhere
+else (pushed down by a box that grew) are counted, not listed, or the whole
+page after the first difference would be. Widths that differ only by the
+engines' scrollbars don't count. Up to 1500 elements are measured.
+
+**Scroll Compared Tabs Together.** The compared tab you are looking at
+leads; the others follow to the same share of their page's height.
+
+**Save Comparison Report.** Writes what the comparison found to a JSON file
+in Firefox's download folder: each engine's version and address, its page
+problems, and the layout differences. Meant for attaching to a bug report.
+
+*Test:* `test_layout_differences_are_listed_scrolled_and_saved` (all
+engines that are built). Untested: the menu items, *Show*.
+
 Limits:
 
 - **WebKitGTK is not Safari.** Same engine family, another build on another
@@ -422,6 +594,14 @@ but no test covers it for that engine.
 | Downloads | Firefox's | into Firefox's folder and list | into Firefox's folder and list (list untested) |
 | Developer tools | Firefox's | Chromium DevTools | WebKit Inspector |
 | Stopped when no tab uses it | (never) | after 5 minutes | after 5 minutes (untested) |
+| Find in page | Firefox's | its own bar | its own bar (no "n of m") |
+| Printing | Firefox's | through a PDF | through a PDF (where GTK can print to a file) |
+| HTTP sign-in | Firefox's | Firefox's prompt | Firefox's prompt (untested in the browser) |
+| Asked before being left | yes | yes | yes |
+| Saved logins | Firefox's | on request | on request (untested) |
+| Do Not Track / Global Privacy Control | yes | yes | no |
+| Site storage kept between sessions | yes | if asked | no |
+| Compared layouts | yes | yes | yes |
 | Sandbox | Firefox's own | needs user namespaces or the setuid helper | where bubblewrap works |
 | Compared with the others | yes | yes | yes |
 | Uncaught errors listed | yes | yes | yes |
@@ -563,6 +743,13 @@ xvfb-run -a -s "-screen 0 1280x1024x24" python3 -m pytest -v tests/
   (Firefox's remote-control protocol). It starts `./hybridfox` with a
   temporary profile and `HYBRID_TEST=1`, which adds a small
   `window.HybridTest` hook for the tests.
+- `tests/test_engine_features.py` and `tests/test_browser_features.py` are
+  the same two kinds of test for what came later (find, printing, HTTP
+  sign-in, layout comparison, saved logins and so on).
+- `tests/test_spikes.py` asks the engines questions that decide what is
+  worth building (which Chromium-only APIs an engine tab has; whether
+  Firefox would do a passkey ceremony for an engine page). It prints the
+  answers and skips on "no".
 - `tests/test_deps.py` checks the pinned downloads offline;
   `tests/test_repo.py` checks for mistakes that were made once.
 
@@ -727,15 +914,25 @@ WebKit crash recovery, a real camera or microphone, and Fedora or Arch.
   site, changes engine or closes; reloading the page doesn't end it.
 - Google blocks signing in from embedded Chromium. Sign in to Google in a
   Gecko tab instead; the shared cookies should then carry over.
-- Switching engines reloads the page. Unsaved form input doesn't carry over.
+- Switching engines reloads the page. Unsaved form input doesn't carry
+  over (a page that asks before being left gets to ask; the scroll position
+  is kept).
 - The address bar's suggestion list hides the Chromium view while it's open.
-- Firefox dialogs drawn inside the window (not separate popups) can end up
-  behind a Chromium view.
-- No Chromium extensions, no Widevine DRM, no printing or find-in-page in
-  Chromium tabs yet. File pickers use Chromium's defaults. Downloads in
-  engine tabs have limits of their own; see "Downloads" above.
-- Firefox self-updates are disabled for this install. Use
-  `./setup.sh --update` instead.
+- No Chromium extensions and no Widevine DRM in Chromium tabs. File
+  pickers use Chromium's defaults. Downloads in engine tabs have limits of
+  their own; see "Downloads" above. Printing goes through a PDF.
+- Engine tabs can't be reached by screen readers through Firefox: an
+  engine's view is another program's window inside Firefox's, with an
+  accessibility tree of its own.
+- The engines render at the scale of the window that started them. A
+  window on a screen with another scale gets engine views at the first
+  one's until the engine next starts.
+- Firefox self-updates are disabled for this install (unless it was set up
+  with `./setup.sh --esr`). Use `./setup.sh --update` instead; the browser
+  says when the pinned builds are old.
+- Opening a link from another program while HybridFox is running may not
+  reach it: the launcher starts Firefox with `--no-remote`, so that it
+  never hands the link to another Firefox you have open. Not yet resolved.
 - A cookie set inside a Blink tab reaches Firefox (and the other engines)
   after up to about a second: CEF has no cookie-change notification, so the
   host polls (see [benchmarks.md](benchmarks.md)). Switching
@@ -768,6 +965,7 @@ engine/
   CMakeLists.txt
 scripts/
   deps.py           pinned downloads (fetch, update, fetch-test-addons)
+  apparmor.sh       the AppArmor profile Chromium's sandbox needs on Ubuntu
   bench.py          benchmarks (docs/benchmarks.md)
   bridge_matrix.py  extension coverage in Gecko vs Blink (docs/extension-bridge.md)
 docs/               this page, benchmarks, extension-bridge report, screenshots
@@ -775,6 +973,8 @@ versions.json       the pinned Firefox, CEF and test add-on builds, with checksu
 tests/
   test_engine_protocol.py  engine hosts through their line protocol
   test_browser.py   the real browser through Marionette
+  test_engine_features.py, test_browser_features.py  the same, for later features
+  test_spikes.py    questions asked of the engines; answers printed
   test_deps.py, test_repo.py  downloads, and checks for past mistakes
   hostlib.py, browserlib.py, marionette.py, conftest.py  test helpers
   signin_site.py    local sign-in site that records each request
@@ -791,8 +991,9 @@ THIRD_PARTY_NOTICES.md  licences and trademarks of what HybridFox uses
    cookies, by giving Chromium a network layer backed by Firefox's.
 2. Render Chromium off-screen into Firefox's compositor, which allows native
    Wayland, correct stacking of in-window dialogs and no XWayland.
-3. Chromium tabs in every window, find-in-page, printing, downloads through
-   Firefox's download manager.
+3. Passkeys in engine tabs, with Firefox doing the ceremony on the engine
+   page's behalf (`tests/test_spikes.py` asks whether Firefox allows it),
+   and device choosers for the Chromium-only APIs.
 
 Not planned: loading an engine into Firefox's own process. Separate
 processes are what keep an engine crash from taking the browser down

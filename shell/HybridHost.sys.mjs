@@ -41,7 +41,11 @@ const SEPARATE_PREF = "hybrid.separateSites";
 const BYPASS = new Set([
   ...COOKIE_CMDS, "attach", "detach", "quit", "unfocus", "dialog-reply", "permission-reply", "private-end",
   "classified", "protection-reset", "bridge-mode", "downloads", "download-cancel",
+  "headers", "auth-reply", "clear-storage",
 ]);
+// Never printed, even with --debug: they can carry a password.
+const SECRET_CMDS = new Set(["auth-reply", "eval"]);
+const KEEP_DATA_PREF = "hybrid.keepEngineData";
 
 const windows = new Map(); // winId -> { window, handler, isPrivate, marker, markerTimer }
 const tabOwner = new Map(); // tabId -> { winId, engine }
@@ -62,6 +66,8 @@ class Engine {
     this.ready = false;
     this.failure = null;
     this.sandbox = null; // the engine's own sandbox: true, false, or null until it says
+    this.version = ""; // what the engine says it is, e.g. "156.0.14+...chromium-156.0.8078.48"
+    this.persistent = false; // its shared profile is kept on disk between sessions
     this.pending = [];
     this.attached = new Set();
     this.attaching = new Set();
@@ -98,7 +104,9 @@ class Engine {
   }
 
   write(obj) {
-    if (DEBUG && !COOKIE_CMDS.has(obj.cmd) && obj.cmd !== "classified") debug(`-> ${this.name}`, obj);
+    if (DEBUG && !COOKIE_CMDS.has(obj.cmd) && obj.cmd !== "classified") {
+      debug(`-> ${this.name}`, SECRET_CMDS.has(obj.cmd) ? { cmd: obj.cmd, id: obj.id, req: obj.req } : obj);
+    }
     this.proc.stdin.write(JSON.stringify(obj) + "\n").catch(e => log("write failed", e));
   }
 
@@ -152,7 +160,7 @@ class Engine {
       this.proc = await Subprocess.call({
         command: path,
         arguments: [],
-        environment: { HYBRID_SCALE: scale },
+        environment: engineEnvironment(this.name, scale),
         environmentAppend: true,
         stderr: "pipe",
       });
@@ -325,6 +333,71 @@ function downloadsDir() {
   }
 }
 
+// What an engine process is started with, besides Firefox's own environment.
+function engineEnvironment(name, scale) {
+  const vars = { HYBRID_SCALE: scale };
+  // Chromium's shared profile on disk between sessions, if the user asked
+  // for that (see keepEngineData) and doesn't have Firefox clear site data
+  // when it closes: a profile kept here would outlive that.
+  if (name === "blink" && Services.prefs.getBoolPref(KEEP_DATA_PREF, false) && !clearsDataOnShutdown()) {
+    vars.HYBRID_CHROMIUM_PERSIST = "1";
+  }
+  return vars;
+}
+
+function clearsDataOnShutdown() {
+  const p = Services.prefs;
+  if (!p.getBoolPref("privacy.sanitize.sanitizeOnShutdown", false)) return false;
+  return ["privacy.clearOnShutdown_v2.cookiesAndStorage", "privacy.clearOnShutdown.cookies",
+          "privacy.clearOnShutdown.offlineApps"].some(name => p.getBoolPref(name, false));
+}
+
+// Headers Firefox adds to every request because the user asked it to. The
+// engines' own requests carry them too (Chromium's; WebKitGTK can't).
+function privacyHeaders() {
+  const p = Services.prefs;
+  const headers = {};
+  if (p.getBoolPref("privacy.donottrackheader.enabled", false)) headers.DNT = "1";
+  if (p.getBoolPref("privacy.globalprivacycontrol.enabled", false) &&
+      p.getBoolPref("privacy.globalprivacycontrol.functionality.enabled", true)) {
+    headers["Sec-GPC"] = "1";
+  }
+  return headers;
+}
+
+function tellHeaders(engine) {
+  if (engine.proc && engine.ready) engine.write({ cmd: "headers", headers: privacyHeaders() });
+}
+
+// The builds this install was set up with (versions.json), and when they
+// were pinned. A pinned Chromium gets no security fixes until the pin moves,
+// so its age is what the browser can honestly say about that.
+const pins = { firefox: "", cef: "", pinned: "", loaded: false };
+const PIN_MAX_DAYS = (() => {
+  const set = env.get("HYBRID_PIN_MAX_DAYS");
+  const days = set === "" ? 35 : Number(set);
+  return Number.isFinite(days) && days >= 0 ? days : 35;
+})();
+(async () => {
+  try {
+    const root = env.get("HYBRID_ROOT");
+    if (!root) return;
+    const v = await IOUtils.readJSON(PathUtils.join(root, "versions.json"));
+    pins.firefox = String(v?.firefox?.version || "");
+    pins.cef = String(v?.cef?.version || "");
+    pins.pinned = /^\d{4}-\d{2}-\d{2}$/.test(v?.pinned || "") ? v.pinned : "";
+  } catch (e) {
+    debug("versions.json not read", e);
+  }
+  pins.loaded = true;
+})();
+
+function pinAgeDays() {
+  if (!pins.pinned) return null;
+  const then = Date.parse(pins.pinned + "T00:00:00Z");
+  return Number.isFinite(then) ? Math.max(0, Math.floor((Date.now() - then) / 86400000)) : null;
+}
+
 function tellDownloadsDir(engine) {
   const dir = downloadsDir();
   if (dir && engine.proc && engine.ready) engine.write({ cmd: "downloads", dir });
@@ -427,12 +500,15 @@ function onEngineLine(engine, line) {
     case "ready":
       engine.ready = true;
       engine.sandbox = typeof ev.sandbox === "boolean" ? ev.sandbox : null;
+      engine.version = typeof ev.version === "string" ? ev.version.slice(0, 200) : "";
+      engine.persistent = ev.persistent === true;
       for (const done of engine.readyWaiters.splice(0)) done(engine.sandbox);
       if (engine.sandbox === false) log(`${engine.info.label} engine is running without its sandbox`);
       CookieSync.start(engine, "normal");
       if ([...windows.values()].some(w => w.isPrivate)) CookieSync.start(engine, "private");
       engine.write({ cmd: "bridge-mode", extensions: Bridge.active });
       tellDownloadsDir(engine);
+      tellHeaders(engine);
       for (const winId of windows.keys()) engine.attach(winId);
       engine.flush();
       engine.noteTabs(); // started, and perhaps never given a tab
@@ -573,6 +649,9 @@ const FAIL_OPEN = !!env.get("HYBRID_FAIL_OPEN");
 const acceptedNoSandbox = new Set();
 const ALLOW_NO_SANDBOX = env.get("HYBRID_ALLOW_NO_SANDBOX") === "1";
 const NO_VERDICT = "no verdict";
+// An experiment, off unless asked for: also ask extensions about page loads
+// (see docs/extension-bridge.md, "Page loads aren't asked").
+const PROBE_NAVIGATIONS = !!env.get("HYBRID_PROBE_NAVIGATIONS");
 const noVerdictFor = ev => (ev.kind === "resource" && !FAIL_OPEN ? NO_VERDICT : "");
 
 // What engines asked about, by engine/kind/scheme (debugState, docs).
@@ -598,7 +677,8 @@ async function classify(engine, ev) {
     reason = noVerdictFor(ev);
     cache = false;
   }
-  if (!reason && ev.kind === "resource" && Bridge.active && tabOwner.has(ev.id)) {
+  const bridged = ev.kind === "resource" || (PROBE_NAVIGATIONS && ev.kind === "navigation");
+  if (!reason && bridged && Bridge.active && tabOwner.has(ev.id)) {
     cache = false;
     const owner = tabOwner.get(ev.id);
     const entry = windows.get(owner.winId);
@@ -610,6 +690,8 @@ async function classify(engine, ev) {
       } else if (r.block) reason = "extension";
       else if (r.redirectBody !== undefined) reply = { redirectBody: r.redirectBody, redirectMime: r.redirectMime || "" };
       else if (r.redirectURL) reply = { redirectURL: r.redirectURL };
+      // Headers an extension set on the request (Do Not Track and the like).
+      if (!reason && r?.headers && Object.keys(r.headers).length) reply.headers = r.headers;
     } catch (e) {
       log("extension check failed for", ev.url, e);
       reason = noVerdictFor(ev);
@@ -799,6 +881,9 @@ const CookieSync = (() => {
             }
             // The separate sites' jars too (they keep their tabs).
             if (engine.ready) engine.send({ cmd: "separate-clear", private: topicJar === "private" });
+            // "Clear cookies and site data": what the engines stored for
+            // sites goes with Firefox's.
+            if (engine.ready) engine.send({ cmd: "clear-storage" });
           }
           break;
       }
@@ -1005,6 +1090,41 @@ export const HybridHost = {
     engines[engine]?.send(obj);
   },
 
+  // What |name| says it is ("" until it has started).
+  versionOf(name) {
+    return engines[name]?.version || "";
+  },
+
+  // Engines and pins, for the status panel and the "outdated" notice.
+  status() {
+    const age = pinAgeDays();
+    return {
+      engines: Object.fromEntries(Object.values(engines).map(e => [e.name, {
+        label: e.info.label,
+        installed: !!env.get(e.info.pathEnv),
+        running: !!e.proc,
+        version: e.version,
+        sandbox: e.sandbox,
+        persistent: e.persistent,
+        failure: e.failure,
+      }])),
+      pins: { ...pins, ageDays: age, maxDays: PIN_MAX_DAYS },
+      // Chromium is the pinned engine that gets no fixes by itself
+      // (WebKitGTK is the distribution's).
+      // (Tests run whatever was pinned, however long ago: there the
+      // notice only appears when a test sets HYBRID_PIN_MAX_DAYS.)
+      stale: age !== null && age > PIN_MAX_DAYS &&
+        !(env.get("HYBRID_TEST") && env.get("HYBRID_PIN_MAX_DAYS") === ""),
+      keepEngineData: Services.prefs.getBoolPref(KEEP_DATA_PREF, false),
+      keepEngineDataOverridden: clearsDataOnShutdown(),
+    };
+  },
+
+  // Keep Chromium's site storage between sessions (next time it starts).
+  setKeepEngineData(on) {
+    Services.prefs.setBoolPref(KEEP_DATA_PREF, !!on);
+  },
+
   // Which of |name|'s processes is running: goes up each time one starts.
   // Something that waits for the user (a dialog) compares it before
   // answering, so an answer never reaches a process that didn't ask.
@@ -1109,3 +1229,10 @@ Services.prefs.addObserver(SEPARATE_PREF, async () => {
 Services.prefs.addObserver("browser.download.", () => {
   for (const engine of Object.values(engines)) tellDownloadsDir(engine);
 });
+
+// Do Not Track / Global Privacy Control switched on or off in Firefox.
+for (const name of ["privacy.donottrackheader.enabled", "privacy.globalprivacycontrol."]) {
+  Services.prefs.addObserver(name, () => {
+    for (const engine of Object.values(engines)) tellHeaders(engine);
+  });
+}

@@ -1,6 +1,8 @@
 {
+  "pinned": "2026-11-05",
   "firefox": {
     "version": "159.0",
+    "channel": "release",
     "files": {
       "x86_64": {
         "url": "https://archive.mozilla.org/pub/firefox/releases/159.0/linux-x86_64/en-US/firefox-159.0.tar.xz",

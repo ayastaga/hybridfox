@@ -40,15 +40,19 @@ user_pref("marionette.port", {port});
 
 
 class Browser:
-    def __init__(self, tmp_path, name, env=None, profile_dirname=PROFILE_DIRNAME, prefs=""):
+    def __init__(self, tmp_path, name, env=None, profile_dirname=PROFILE_DIRNAME, prefs="", keep=False):
+        """|keep|: leave the profile behind on quit(), and quit the way a
+        person does (so the session is saved), for a test that starts the
+        browser again on the same profile."""
         os.makedirs(ARTIFACTS, exist_ok=True)
+        self.keep = keep
         self.data = tmp_path / "data"
         profile = self.data / profile_dirname / "firefox-profile"
-        profile.mkdir(parents=True)
+        profile.mkdir(parents=True, exist_ok=True)
         port = free_port()
         (profile / "user.js").write_text(PREFS.replace("{port}", str(port)) + prefs)
         self.log_path = os.path.join(ARTIFACTS, f"{name}-browser.log")
-        self.log = open(self.log_path, "w")
+        self.log = open(self.log_path, "a" if keep else "w")
         self.proc = subprocess.Popen(
             [os.path.join(ROOT, "hybridfox"), "--marionette", "about:blank"],
             env={
@@ -101,7 +105,7 @@ class Browser:
 
     def quit(self):
         try:
-            self.m.js("Services.startup.quit(Ci.nsIAppStartup.eForceQuit)")
+            self.m.js("Services.startup.quit(Ci.nsIAppStartup.%s)" % ("eAttemptQuit" if self.keep else "eForceQuit"))
         except Exception:
             pass
         try:
@@ -112,4 +116,5 @@ class Browser:
             self.proc.wait()
         self.log.close()
         # Profiles are 50-100 MB, and /tmp is often a small RAM disk.
-        shutil.rmtree(self.data, ignore_errors=True)
+        if not self.keep:
+            shutil.rmtree(self.data, ignore_errors=True)

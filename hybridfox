@@ -54,12 +54,18 @@ sandbox=1
 userns_blocked=0
 [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" == 1 ]] && userns_blocked=1
 [[ "$(cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null || echo 1)" == 0 ]] && userns_blocked=1
-if (( userns_blocked )) && [[ ! -u "$ROOT/engine/build/out/chrome-sandbox" ]]; then
+# An AppArmor profile that lets this engine host make them (the way
+# distributions allow their own browsers; see scripts/apparmor.sh).
+userns_allowed=0
+grep -qsF "\"$HOST\"" /etc/apparmor.d/hybridfox-chromium* 2>/dev/null && userns_allowed=1
+if (( userns_blocked )) && (( ! userns_allowed )) && [[ ! -u "$ROOT/engine/build/out/chrome-sandbox" ]]; then
   sandbox=0
   warn "Your system restricts user namespaces, so Chromium tabs will run WITHOUT"
   warn "Chromium's sandbox. To enable it, run once:"
+  warn "  sudo '$ROOT/scripts/apparmor.sh' install"
+  warn "(or, on a system without AppArmor 4, the older setuid helper:"
   warn "  sudo chown root:root '$ROOT/engine/build/out/chrome-sandbox'"
-  warn "  sudo chmod 4755 '$ROOT/engine/build/out/chrome-sandbox'"
+  warn "  sudo chmod 4755 '$ROOT/engine/build/out/chrome-sandbox')"
 fi
 [[ "$(id -u)" == 0 ]] && sandbox=0
 (( sandbox )) || export HYBRID_NO_SANDBOX=1

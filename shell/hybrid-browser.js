@@ -119,6 +119,7 @@
         if (!ev.loading) {
           recordHistory(h);
           h.loadedUrl = h.url;
+          restoreScroll(tab);
         }
         h.ledPending = false;
         if (!ev.loading && h.loading) h.loads++;
@@ -145,9 +146,16 @@
         break;
       }
       case "closed":
+        // Closed because the tab is leaving this engine (askToLeave): the
+        // tab stays, and leaveEngine carries on.
+        if (h?.leaving) {
+          h.leaving.closed();
+          break;
+        }
         // The page closed itself (window.close(), e.g. a finished sign-in
         // popup). Tabs Firefox closed are already unmapped.
         if (tab) {
+          closeFind(tab);
           tabsById.delete(ev.id);
           delete tab._hybrid;
           gBrowser.removeTab(tab);
@@ -165,6 +173,20 @@
         break;
       case "download":
         onDownload(tab, ev);
+        break;
+      case "eval-result": {
+        const done = evalWaiters.get(ev.req);
+        if (done) done(ev);
+        break;
+      }
+      case "find":
+        if (h) onFindResult(tab, ev);
+        break;
+      case "printed":
+        onPrinted(tab, ev);
+        break;
+      case "auth":
+        askAuth(tab, ev);
         break;
       case "media":
         if (!h) break;
@@ -317,6 +339,10 @@
       media: null, allowed: new Map(), permissionBars: new Map(),
       problems: [], // what went wrong on the page (see "page problems")
       loadedUrl: url, // the address of the page last loaded (see leadOncePerLoad)
+      // The site whose rule put this tab on this engine, if one did: a tab
+      // that is here for a site goes back to Gecko when it leaves the site.
+      ruleSite: ruleFor(siteOf(url)) === engine ? siteOf(url) : null,
+      leaving: null, // set while the page is asked whether it may be left
     };
   }
 
@@ -335,6 +361,7 @@
 
   function engineLabel(h) {
     let label = LABEL[h.engine];
+    if (h.engine === "blink" && HybridHost.status().stale) label += " · outdated";
     if (engineFailures[h.engine]) return `${label} · stopped`;
     if (h.zoom !== 1) label += ` ${Math.round(h.zoom * 100)}%`;
     if (isSeparateJar(h.jar)) label += " · separate";
@@ -430,12 +457,20 @@
       const reply = r => sendAsyncMessage("hybrid:probe-done", { req: data.req, ...r });
       let ch;
       try {
-        ch = NetUtil.newChannel({
-          uri: data.url,
-          loadingNode: content.document,
-          securityFlags: Ci.nsILoadInfo.SEC_ALLOW_CROSS_ORIGIN_SEC_CONTEXT_IS_NULL,
-          contentPolicyType: data.policyType,
-        });
+        if (data.policyType === Ci.nsIContentPolicy.TYPE_DOCUMENT) {
+          // A page load has no loading document (HYBRID_PROBE_NAVIGATIONS).
+          ch = Services.io.newChannelFromURI(
+            Services.io.newURI(data.url), null, null, content.document.nodePrincipal,
+            Ci.nsILoadInfo.SEC_ALLOW_CROSS_ORIGIN_SEC_CONTEXT_IS_NULL, data.policyType
+          );
+        } else {
+          ch = NetUtil.newChannel({
+            uri: data.url,
+            loadingNode: content.document,
+            securityFlags: Ci.nsILoadInfo.SEC_ALLOW_CROSS_ORIGIN_SEC_CONTEXT_IS_NULL,
+            contentPolicyType: data.policyType,
+          });
+        }
         // Decision only: extensions decide before the cache is consulted;
         // allowed requests then stop at "not cached" without any network.
         ch.loadFlags |= Ci.nsIRequest.LOAD_FROM_CACHE | Ci.nsICachingChannel.LOAD_ONLY_FROM_CACHE;
@@ -460,10 +495,23 @@
             if (body.length < 4 * 1024 * 1024) body += chunk;
           },
           onStopRequest(r, status) {
+            // Privacy signals the request ended up carrying: Firefox's own
+            // (by the user's settings) or an extension's. Extensions set
+            // headers before the cache is asked, so they are on the request
+            // although it was never sent.
+            const headers = {};
+            try {
+              const http = r.QueryInterface(Ci.nsIHttpChannel);
+              for (const name of ["DNT", "Sec-GPC"]) {
+                try {
+                  headers[name] = http.getRequestHeader(name);
+                } catch (e) {}
+              }
+            } catch (e) {}
             if (finalURL.startsWith("moz-extension:")) reply({ redirectBody: body, redirectMime: mime });
             else if (status === Cr.NS_ERROR_ABORT) reply({ block: true });
-            else if (finalURL && finalURL !== data.url && /^https?:/.test(finalURL)) reply({ redirectURL: finalURL });
-            else reply({ allow: true });
+            else if (finalURL && finalURL !== data.url && /^https?:/.test(finalURL)) reply({ redirectURL: finalURL, headers });
+            else reply({ allow: true, headers });
           },
         });
       } catch (e) {
@@ -599,7 +647,9 @@
       tab.linkedBrowser.messageManager.sendAsyncMessage("hybrid:probe", {
         req,
         url: ev.url,
-        policyType: POLICY_TYPE[ev.type] ?? Ci.nsIContentPolicy.TYPE_OTHER,
+        policyType: ev.kind === "navigation"
+          ? Ci.nsIContentPolicy.TYPE_DOCUMENT
+          : POLICY_TYPE[ev.type] ?? Ci.nsIContentPolicy.TYPE_OTHER,
       });
     });
   }
@@ -638,6 +688,7 @@
     geckoLoad(tab.linkedBrowser, "about:blank");
     send(engine, { cmd: "create", id, win: winId, jar, url, visible, ...contentRect() });
     persist(tab);
+    maybeSayStale(tab, engine);
     if (tab.selected) {
       updateChrome();
       // On the start page the next step is typing an address.
@@ -648,13 +699,26 @@
 
   // Leave the current engine, pulling its latest cookies into Firefox first
   // (a separate site's jar is never mirrored, so there is nothing to pull).
-  async function leaveEngine(tab) {
+  // |ask|: let the page object first, as it may when it would lose unsaved
+  // work ("leave this page?"). Resolves to null if the user stays.
+  async function leaveEngine(tab, ask = false) {
     const h = tab._hybrid;
     h.switching = true;
     if (h.jar === JAR) await HybridHost.flushCookies(h.engine, JAR);
     if (tab._hybrid !== h) return null;
+    let closed = false;
+    if (ask) {
+      const answer = await askToLeave(h);
+      if (tab._hybrid !== h) return null;
+      if (answer === "stay") {
+        h.switching = false;
+        return null;
+      }
+      closed = answer === "closed";
+    }
     forgetPermissions(tab);
-    send(h.engine, { cmd: "close", id: h.id });
+    closeFind(tab);
+    if (!closed) send(h.engine, { cmd: "close", id: h.id });
     tabsById.delete(h.id);
     HybridHost.releaseTab(h.id);
     delete tab._hybrid;
@@ -662,10 +726,32 @@
     return h;
   }
 
-  async function toGecko(tab, urlOverride) {
+  // Close the view the way a person closes a page: the engine runs the
+  // page's "before unload" check, and the page's question (if it has one)
+  // comes back as a dialog (showDialog). "closed": it is gone; "stay": the
+  // user chose to; "silent": nothing was heard, so it is closed the plain way.
+  const LEAVE_WAIT_MS = 1500;
+  function askToLeave(h) {
+    return new Promise(resolve => {
+      const done = answer => {
+        window.clearTimeout(timer);
+        h.leaving = null;
+        resolve(answer);
+      };
+      let timer = window.setTimeout(() => done("silent"), LEAVE_WAIT_MS);
+      h.leaving = {
+        closed: () => done("closed"),
+        asked: () => window.clearTimeout(timer), // the user is deciding: no hurry
+        stayed: () => done("stay"),
+      };
+      send(h.engine, { cmd: "close", id: h.id, ask: true });
+    });
+  }
+
+  async function toGecko(tab, urlOverride, ask = false) {
     const h = tab?._hybrid;
     if (!h || h.switching) return;
-    if (!(await leaveEngine(tab))) return;
+    if (!(await leaveEngine(tab, ask))) return;
     tab.linkedBrowser.userTypedValue = null;
     try {
       SessionStore.deleteCustomTabValue(tab, SESSION_KEY);
@@ -707,11 +793,18 @@
     updateChrome();
   }
 
-  async function switchEngine(tab, engine, url) {
+  // |manual|: the user chose this engine for this tab (a menu, the button,
+  // Ctrl+Alt+E), as opposed to a rule, a restored session or a comparison.
+  async function switchEngine(tab, engine, url, { manual = false } = {}) {
     if (!tab) return;
     const current = tab._hybrid?.engine || "gecko";
     if (current === engine) return;
-    if (engine === "gecko") return toGecko(tab, url);
+    if (manual) {
+      await rememberScroll(tab);
+      if (tab.closing || !tab.linkedBrowser || (tab._hybrid?.engine || "gecko") !== current) return;
+      if (current === "gecko" && engine !== "gecko") noteManualSwitch(tab, engine, url);
+    }
+    if (engine === "gecko") return toGecko(tab, url, true);
     if (engineFailures[engine] || HybridHost.failureOf(engine)) {
       log(MENU_LABEL[engine], "unavailable:", engineFailures[engine] || HybridHost.failureOf(engine));
       return;
@@ -723,7 +816,7 @@
     if (tab.closing || !tab.linkedBrowser || (tab._hybrid?.engine || "gecko") !== current) return;
     if (tab._hybrid) {
       if (tab._hybrid.switching) return;
-      const h = await leaveEngine(tab);
+      const h = await leaveEngine(tab, true);
       if (!h) return;
       url = url || h.url;
       // Closed while the old engine handed over its cookies: opening now
@@ -733,18 +826,20 @@
     openInEngine(tab, engine, url);
   }
 
+  // Ctrl+Alt+E goes between Gecko and Chromium: the engine a site may need.
+  // WebKit is for comparing, and is chosen from the menu.
   function cycleEngine(tab) {
     const current = tab._hybrid?.engine || "gecko";
-    const order = ENGINE_ORDER.filter(e => e === "gecko" || !HybridHost.failureOf(e));
-    const next = order[(order.indexOf(current) + 1) % order.length];
-    switchEngine(tab, next);
+    const next = current === "gecko" && !HybridHost.failureOf("blink") ? "blink" : "gecko";
+    return switchEngine(tab, next, undefined, { manual: true });
   }
 
   function persist(tab) {
     // Private windows are never saved by Firefox's session store anyway.
     if (isPrivate || !tab._hybrid) return;
     try {
-      SessionStore.setCustomTabValue(tab, SESSION_KEY, JSON.stringify({ engine: tab._hybrid.engine, url: tab._hybrid.url }));
+      const { engine, url, title } = tab._hybrid;
+      SessionStore.setCustomTabValue(tab, SESSION_KEY, JSON.stringify({ engine, url, title: String(title || "").slice(0, 200) }));
     } catch (e) {}
   }
 
@@ -762,8 +857,17 @@
       } catch (e) {}
       if (!saved) continue;
       try {
-        const { engine, url } = JSON.parse(saved);
-        if (ENGINES[engine]) switchEngine(tab, engine, url);
+        const { engine, url, title } = JSON.parse(saved);
+        if (!ENGINES[engine]) continue;
+        // A tab Firefox hasn't loaded yet (it restores tabs when they are
+        // first looked at) waits too: its engine isn't started, nor its
+        // page loaded, for a tab nobody may open. SSTabRestored brings it
+        // back here when Firefox restores it.
+        if (tab.hasAttribute("pending") && !tab.selected) {
+          if (title) setTabLabel(tab, title);
+          continue;
+        }
+        switchEngine(tab, engine, url);
       } catch (e) {}
     }
   }
@@ -773,7 +877,7 @@
     const selected = gBrowser.selectedTab;
     for (const tab of tabsById.values()) {
       const h = tab._hybrid;
-      const want = tab === selected && !overlayOpen && !(h.dialogs > 0);
+      const want = tab === selected && !overlayOpen && !dialogOverlay && !(h.dialogs > 0);
       if (want && !h.visible) {
         h.visible = true;
         h.rect = contentRect();
@@ -841,7 +945,10 @@
     const tab = gBrowser.selectedTab;
     const h = tab._hybrid;
     engineButton.setAttribute("engine", h ? h.engine : "gecko");
-    engineButton.setAttribute("label", h ? engineLabel(h) : "Gecko" + problemsSuffix(problemsOf(tab)));
+    engineButton.setAttribute(
+      "label",
+      h ? engineLabel(h) : "Gecko" + (isAsChrome(tab) ? " · as Chrome" : "") + problemsSuffix(problemsOf(tab))
+    );
     engineButton.toggleAttribute("failed", !!(h && engineFailures[h.engine]));
     engineButton.setAttribute(
       "tooltiptext",
@@ -922,6 +1029,24 @@
     h.lastRedirect = spec;
     h.lastRedirectAt = now;
     const url = webURL(spec);
+    // ...and to the engine their site calls for: a site with a rule for
+    // another engine goes there, and a tab that is on this engine because
+    // of a site's rule goes back to Gecko when it is sent somewhere else.
+    // (Compared tabs stay put: each shows the page in its own engine.)
+    if (!groupOf(tab)) {
+      const site = siteOf(url);
+      const rule = ruleFor(site);
+      if (rule && rule !== h.engine && !HybridHost.failureOf(rule)) {
+        debug("site rule sends", url, "to", rule);
+        switchEngine(tab, rule, url);
+        return;
+      }
+      if (!rule && site && h.ruleSite && site !== h.ruleSite) {
+        debug("leaving", h.ruleSite, "(here by its rule): back to Gecko for", url);
+        switchEngine(tab, "gecko", url);
+        return;
+      }
+    }
     // Typed addresses, bookmarks and history go to the jar their site calls
     // for. (Links followed inside the page stay in the tab's jar, so sign-in
     // redirects through other sites keep working.)
@@ -949,6 +1074,7 @@
       if ((flags & STATE_STOP) && (flags & STATE_IS_WINDOW) && !tab._hybrid) {
         // Give script-rendered pages a moment to show a refusal.
         window.setTimeout(() => checkRefusal(browser), 1500);
+        restoreScroll(tab);
       }
       if (!(flags & STATE_START) || !(flags & STATE_IS_DOCUMENT)) return;
       let spec = "";
@@ -969,6 +1095,24 @@
           debug("site rule sends", spec, "to", engine);
           window.setTimeout(() => switchEngine(tab, engine, spec), 0);
           return;
+        }
+        // Gecko calls itself Chrome on the sites asked for (and only
+        // there). The request under way was made under the other name, so
+        // it is started again.
+        try {
+          const bc = browser.browsingContext;
+          const want = asChrome(tab, site) ? chromeUA() : "";
+          if (bc && (bc.customUserAgent || "") !== want) {
+            bc.customUserAgent = want;
+            if (tab.selected) updateChrome();
+            if (/^https?:/i.test(spec)) {
+              request.cancel(Cr.NS_BINDING_ABORTED);
+              window.setTimeout(() => plainLoad(browser, spec), 0);
+              return;
+            }
+          }
+        } catch (e) {
+          debug("could not set the tab's user agent", e);
         }
         // Led with the address asked for, before any redirect, so each
         // engine follows its own redirects. A reload asks for the address
@@ -1025,6 +1169,9 @@
     if (!tab.selected) gBrowser.selectedTab = tab;
     h.dialogs++;
     syncVisibility();
+    // The page's answer to being left for another engine (askToLeave).
+    const leaving = ev.type === "beforeunload" ? h.leaving : null;
+    leaving?.asked();
     let title = "";
     try {
       title = new URL(ev.origin).host;
@@ -1056,6 +1203,7 @@
     if (sameProcess()) h.dialogs = Math.max(0, h.dialogs - 1);
     syncVisibility();
     reply(ok, text);
+    if (leaving && !ok && h.leaving === leaving) leaving.stayed();
   }
 
   // ------------------------------------------------ camera and microphone --
@@ -1174,6 +1322,405 @@
     if (!h) return;
     h.allowed.clear();
     for (const entry of [...h.permissionBars.values()]) entry.drop();
+  }
+
+  // ----------------------------------------------------------------- eval --
+  // Run a script in a tab's page, whatever its engine, and get its value
+  // back (through JSON, so only plain data). The same script gives
+  // comparable answers in all three: that is what layout comparison, the
+  // scroll position kept across an engine switch and filling a saved login
+  // are built on. What comes back is the page's to shape: treat it as such.
+  const evalWaiters = new Map();
+  let nextEval = 1;
+  const MAX_EVAL_JSON = 2 * 1024 * 1024;
+  const EVAL_FRAME_SCRIPT = `
+    addMessageListener("hybrid:eval", ({ data }) => {
+      const reply = (ok, json) =>
+        sendAsyncMessage("hybrid:eval-done", { req: data.req, ok: !!ok, json: ok ? String(json) : "" });
+      try {
+        // Only web pages, and with the page's own rights (never Firefox's).
+        if (!/^(https?|file):/.test(content.location.href)) throw new Error("not a web page");
+        const sandbox = Cu.Sandbox(content, { sandboxPrototype: content, wantXrays: false });
+        Cu.exportFunction(reply, sandbox, { defineAs: "__hybridReply" });
+        Cu.evalInSandbox(
+          "(async () => { try { __hybridReply(true, JSON.stringify(await (" + data.code +
+            ")) ?? 'null'); } catch (e) { __hybridReply(false, ''); } })()",
+          sandbox
+        );
+      } catch (e) {
+        reply(false, "");
+      }
+    });`;
+  try {
+    window.messageManager.addMessageListener("hybrid:eval-done", m => evalWaiters.get(m.data?.req)?.(m.data));
+    window.messageManager.loadFrameScript("data:application/javascript," + encodeURIComponent(EVAL_FRAME_SCRIPT), true);
+  } catch (e) {
+    log("scripts can't be run in Gecko tabs", e);
+  }
+
+  // Resolves to the value, or undefined (no answer in time, an error in the
+  // script, a page that isn't a web page).
+  // |gesture| (Chromium only): as if the user had just acted in the page.
+  function evalIn(tab, code, timeoutMs = 3000, gesture = false) {
+    return new Promise(resolve => {
+      const req = nextEval++;
+      const finish = value => {
+        window.clearTimeout(timer);
+        evalWaiters.delete(req);
+        resolve(value);
+      };
+      const timer = window.setTimeout(() => finish(undefined), timeoutMs);
+      evalWaiters.set(req, r => {
+        let value;
+        if (r?.ok && typeof r.json === "string" && r.json.length <= MAX_EVAL_JSON) {
+          try {
+            value = JSON.parse(r.json);
+          } catch (e) {}
+        }
+        finish(value);
+      });
+      try {
+        const h = tab._hybrid;
+        if (h) send(h.engine, { cmd: "eval", id: h.id, req, code, gesture });
+        else tab.linkedBrowser.messageManager.sendAsyncMessage("hybrid:eval", { req, code });
+      } catch (e) {
+        finish(undefined);
+      }
+    });
+  }
+
+  // ---- the scroll position, kept across an engine switch the user asked
+  // for: how far down the page they were, as a share of what can scroll.
+  const SCROLL_GET = `(() => {
+    const max = (document.scrollingElement || document.documentElement).scrollHeight - window.innerHeight;
+    return max > 0 ? window.scrollY / max : 0;
+  })()`;
+  const scrollSet = share => `(() => {
+    const max = (document.scrollingElement || document.documentElement).scrollHeight - window.innerHeight;
+    window.scrollTo(window.scrollX, Math.round(Math.max(0, max) * ${Number(share)}));
+    return true;
+  })()`;
+  async function rememberScroll(tab) {
+    tab._hybridScroll = null;
+    if (!isWeb(addressOf(tab))) return;
+    const share = await evalIn(tab, SCROLL_GET, 400);
+    if (typeof share === "number" && share > 0.001 && share <= 1) tab._hybridScroll = { share, at: Date.now() };
+  }
+  // Called when a page has finished loading in the tab.
+  function restoreScroll(tab) {
+    const saved = tab._hybridScroll;
+    if (!saved) return;
+    tab._hybridScroll = null;
+    if (Date.now() - saved.at > 20000) return; // that switch is long over
+    window.setTimeout(() => {
+      if (!tab.closing && tab.linkedBrowser) evalIn(tab, scrollSet(saved.share), 2000);
+    }, 250);
+  }
+
+  // ---- sites the user keeps opening with Chromium by hand: after the
+  // second time, offer the rule. (Counts are kept per site, in a pref, and
+  // never for private windows.)
+  const SWITCH_PREF = "hybrid.switchCounts";
+  function switchCounts() {
+    try {
+      const c = JSON.parse(Services.prefs.getStringPref(SWITCH_PREF, "{}"));
+      return c && typeof c === "object" ? c : {};
+    } catch (e) {
+      return {};
+    }
+  }
+  function setSwitchCount(site, n) {
+    const counts = switchCounts();
+    delete counts[site];
+    counts[site] = n; // newest last
+    const sites = Object.keys(counts);
+    if (sites.length > 50) delete counts[sites[0]];
+    Services.prefs.setStringPref(SWITCH_PREF, JSON.stringify(counts));
+  }
+  function noteManualSwitch(tab, engine, url) {
+    if (isPrivate || engine !== "blink") return;
+    const site = siteOf(url || tab.linkedBrowser.currentURI?.spec || "");
+    if (!site || ruleFor(site)) return;
+    const before = switchCounts()[site];
+    if (before === -1) return; // "don't ask for this site"
+    const n = (Number.isInteger(before) ? before : 0) + 1;
+    setSwitchCount(site, n);
+    if (n >= 2) window.setTimeout(() => offerRule(tab, site, engine), 1500);
+  }
+  async function offerRule(tab, site, engine) {
+    if (tab.closing || !tab.linkedBrowser || ruleFor(site)) return;
+    const box = gBrowser.getNotificationBox(tab.linkedBrowser);
+    if (box.getNotificationWithValue("hybrid-learn")) return;
+    try {
+      const bar = await box.appendNotification(
+        "hybrid-learn",
+        {
+          label: `You’ve opened ${site} with the ${MENU_LABEL[engine]} more than once. Always open it that way?`,
+          priority: box.PRIORITY_INFO_MEDIUM,
+        },
+        [
+          {
+            label: "Always",
+            accessKey: "A",
+            callback: () => {
+              setRule(site, engine);
+              if (tab._hybrid?.engine === engine) tab._hybrid.ruleSite = site;
+            },
+          },
+          { label: "Don’t Ask for This Site", accessKey: "D", callback: () => setSwitchCount(site, -1) },
+        ]
+      );
+      if (bar) bar.timeout = Date.now() + 60000; // outlives the placeholder's address changes
+    } catch (e) {
+      log("could not offer a site rule", e);
+    }
+  }
+
+  // ---------------------------------------------------------- find in page --
+  // Firefox's find bar would search the blank placeholder. An engine tab
+  // gets a small bar of its own under the page; the engine does the finding
+  // and says how many matches there are.
+  function openFind(tab) {
+    const h = tab?._hybrid;
+    if (!h) return false;
+    let f = tab._hybridFind;
+    if (!f) {
+      const html = (name, text, style) => {
+        const node = document.createElementNS(HTML_NS, name);
+        if (text) node.textContent = text;
+        if (style) node.setAttribute("style", style);
+        return node;
+      };
+      const bar = document.createXULElement("hbox");
+      bar.className = "hybrid-findbar";
+      bar.setAttribute("align", "center");
+      bar.setAttribute("style", "padding: 4px 8px; gap: 6px; border-top: 1px solid ThreeDShadow; font: message-box;");
+      const input = html("input", "", "width: 18em;");
+      input.setAttribute("placeholder", `Find in page (${LABEL[h.engine]})`);
+      const label = html("span", "", "min-width: 7em; opacity: 0.8;");
+      const button = (text, title, action) => {
+        const b = html("button", text);
+        b.setAttribute("title", title);
+        b.addEventListener("click", action);
+        return b;
+      };
+      f = { bar, input, label, text: "" };
+      input.addEventListener("input", () => findIn(tab, false, true));
+      input.addEventListener("keydown", e => {
+        if (e.key === "Enter") findIn(tab, true, !e.shiftKey);
+        else if (e.key === "Escape") closeFind(tab, true);
+        else return;
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      bar.append(
+        input,
+        button("‹", "Previous match (Shift+Enter)", () => findIn(tab, true, false)),
+        button("›", "Next match (Enter)", () => findIn(tab, true, true)),
+        label,
+        button("✕", "Close (Esc)", () => closeFind(tab, true))
+      );
+      gBrowser.getBrowserContainer(tab.linkedBrowser).append(bar);
+      tab._hybridFind = f;
+    }
+    // The keyboard is with the engine's view: take it back for the field.
+    send(h.engine, { cmd: "unfocus", win: winId });
+    window.setTimeout(() => {
+      f.input.focus();
+      f.input.select();
+    }, 0);
+    return true;
+  }
+  function findIn(tab, next, forward) {
+    const h = tab._hybrid;
+    const f = tab._hybridFind;
+    if (!h || !f) return;
+    const text = f.input.value;
+    if (!text) f.label.textContent = "";
+    send(h.engine, { cmd: "find", id: h.id, text, forward, next: next && text === f.text, matchCase: false });
+    f.text = text;
+  }
+  function onFindResult(tab, ev) {
+    const f = tab._hybridFind;
+    if (!f || !f.text || ev.final === false) return;
+    const n = Number.isInteger(ev.count) && ev.count > 0 ? ev.count : 0;
+    f.count = n;
+    f.label.textContent = !n ? "No matches" : ev.active > 0 ? `${ev.active} of ${n}` : `${n} match${n === 1 ? "" : "es"}`;
+  }
+  function closeFind(tab, refocus = false) {
+    const f = tab?._hybridFind;
+    if (!f) return;
+    f.bar.remove();
+    delete tab._hybridFind;
+    const h = tab._hybrid;
+    if (!h) return;
+    send(h.engine, { cmd: "find-stop", id: h.id });
+    if (refocus && tab.selected) send(h.engine, { cmd: "focus", id: h.id });
+  }
+
+  // -------------------------------------------------------------- printing --
+  // The engine writes the page out as a PDF; Firefox opens that in a tab
+  // and prints it, with its own dialog and printers. The file is temporary
+  // and goes when that tab closes.
+  const printJobs = new Set();
+  function printEngineTab(tab) {
+    const h = tab?._hybrid;
+    if (!h) return false;
+    const path = PathUtils.join(
+      PathUtils.tempDir,
+      `hybridfox-print-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.pdf`
+    );
+    printJobs.add(path);
+    send(h.engine, { cmd: "print", id: h.id, path });
+    return true;
+  }
+  async function onPrinted(tab, ev) {
+    if (typeof ev.path !== "string" || !printJobs.delete(ev.path)) return; // not one we asked for
+    if (!ev.ok) {
+      log("the engine couldn't write the page as a PDF", ev.path);
+      try {
+        const box = gBrowser.getNotificationBox(tab?.linkedBrowser || gBrowser.selectedBrowser);
+        const bar = await box.appendNotification(
+          "hybrid-print-failed",
+          { label: "This page couldn’t be prepared for printing.", priority: box.PRIORITY_WARNING_MEDIUM },
+          []
+        );
+        if (bar) bar.timeout = Date.now() + 15000;
+      } catch (e) {}
+      return;
+    }
+    const uri = PathUtils.toFileURI(ev.path);
+    const pdfTab = gBrowser.addTrustedTab(uri, { inBackground: false, relatedToCurrent: true });
+    pdfTab._hybridPrintFile = ev.path;
+    // Once Firefox has the PDF open, its print dialog.
+    for (let i = 0; i < 50; i++) {
+      await new Promise(r => window.setTimeout(r, 200));
+      if (pdfTab.closing || !pdfTab.linkedBrowser) return;
+      const b = pdfTab.linkedBrowser;
+      if (!b.webProgress?.isLoadingDocument && b.currentURI?.spec === uri) break;
+    }
+    await new Promise(r => window.setTimeout(r, 600));
+    try {
+      if (!pdfTab.closing && pdfTab.selected) window.PrintUtils.startPrintWindow(pdfTab.linkedBrowser.browsingContext, {});
+    } catch (e) {
+      log("could not open the print dialog; print the PDF tab with Ctrl+P", e);
+    }
+  }
+
+  // ---------------------------------------------------------- HTTP sign-in --
+  // A site (or a proxy) asking for a name and password in an engine tab:
+  // asked with Firefox's own prompt on the tab. What the site says about
+  // itself is the site's; it is shown as text, and cut short.
+  async function askAuth(tab, ev) {
+    const h = tab?._hybrid;
+    const generation = HybridHost.generationOf(ev.engine);
+    const sameProcess = () => HybridHost.generationOf(ev.engine) === generation;
+    const reply = (ok, user = "", password = "") => {
+      if (sameProcess()) send(ev.engine, { cmd: "auth-reply", req: ev.req, ok: !!ok, user, password });
+    };
+    if (!h) {
+      reply(false);
+      return;
+    }
+    if (!tab.selected) gBrowser.selectedTab = tab;
+    h.dialogs++;
+    syncVisibility();
+    const host = String(ev.host || "").slice(0, 200) + (ev.port ? `:${ev.port}` : "");
+    const realm = String(ev.realm || "").slice(0, 150);
+    const text =
+      (ev.proxy ? `The proxy ${host} is asking for a user name and password.` : `${host} is asking for your user name and password.`) +
+      (realm ? ` The site says: “${realm}”` : "");
+    let ok = false;
+    let user = "";
+    let password = "";
+    try {
+      const r = await Services.prompt.asyncPromptUsernameAndPassword(
+        tab.linkedBrowser.browsingContext, Ci.nsIPrompt.MODAL_TYPE_TAB, "Sign in", text, "", "", null, false
+      );
+      const get = (...names) => {
+        for (const n of names) {
+          try {
+            const v = r.getProperty(n);
+            if (v !== undefined && v !== null) return v;
+          } catch (e) {}
+        }
+        return "";
+      };
+      ok = !!get("ok");
+      user = String(get("user", "username"));
+      password = String(get("pass", "password"));
+    } catch (e) {
+      log("sign-in prompt failed", e);
+    }
+    if (sameProcess()) h.dialogs = Math.max(0, h.dialogs - 1);
+    syncVisibility();
+    reply(ok, user, password);
+  }
+
+  // ------------------------------------------------- identifying as Chrome --
+  // Many sites that refuse Firefox only look at what the browser calls
+  // itself. For those, Gecko can call itself Chrome on that site: the page
+  // stays in Firefox's engine, with everything Firefox has (extensions,
+  // containers, saved logins), which a switch to Chromium gives up. Sites
+  // are kept in a pref; never recorded from private windows, where the
+  // choice lasts for the tab.
+  const UA_PREF = "hybrid.chromeUASites";
+  function uaSites() {
+    try {
+      const list = JSON.parse(Services.prefs.getStringPref(UA_PREF, "[]"));
+      return new Set(Array.isArray(list) ? list.filter(x => typeof x === "string" && x) : []);
+    } catch (e) {
+      return new Set();
+    }
+  }
+  function setUASite(site, on) {
+    if (!site || isPrivate) return;
+    const sites = uaSites();
+    if (on) sites.add(site);
+    else sites.delete(site);
+    Services.prefs.setStringPref(UA_PREF, JSON.stringify([...sites].sort()));
+  }
+  function chromeUA() {
+    // The Chromium this install has, if it has said; else a recent one.
+    const major = /chromium-(\d+)/.exec(HybridHost.versionOf("blink"))?.[1] || /^(\d+)\./.exec(HybridHost.status().pins.cef)?.[1] || "140";
+    return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+  }
+  function asChrome(tab, site) {
+    return !!site && (tab._hybridUASite === site || uaSites().has(site));
+  }
+  function isAsChrome(tab) {
+    try {
+      return !tab._hybrid && !!tab.linkedBrowser.browsingContext?.customUserAgent;
+    } catch (e) {
+      return false;
+    }
+  }
+  function plainLoad(browser, spec) {
+    const opts = { triggeringPrincipal: systemPrincipal };
+    if (browser.fixupAndLoadURIString) browser.fixupAndLoadURIString(spec, opts);
+    else browser.loadURI(Services.io.newURI(spec), opts);
+  }
+  function identifyAsChrome(tab, site, on) {
+    if (!site || tab._hybrid) return;
+    if (isPrivate) tab._hybridUASite = on ? site : null;
+    else setUASite(site, on);
+    if (!on && tab._hybridUASite === site) tab._hybridUASite = null;
+    log(on ? "identifying as Chrome on" : "no longer identifying as Chrome on", site);
+    const spec = tab.linkedBrowser.currentURI?.spec || "";
+    if (isWeb(spec) && siteOf(spec) === site) plainLoad(tab.linkedBrowser, spec);
+  }
+
+  // ---- "this page needs something only Chromium has"
+  // An error nobody caught that names one of these is a page trying to use
+  // it. Firefox's engine doesn't have them and calling itself Chrome won't
+  // add them, so the offer is Chromium's engine.
+  const CHROMIUM_ONLY =
+    /\b(navigator\.(usb|serial|hid|bluetooth)|show(Open|Save)FilePicker|showDirectoryPicker|EyeDropper|documentPictureInPicture|queryLocalFonts)\b/;
+  const MISSING = /\b(undefined|not a function|not defined|null)\b/;
+  function maybeSuggestForError(tab, text) {
+    if (tab._hybrid || typeof text !== "string" || !MISSING.test(text)) return;
+    const m = CHROMIUM_ONLY.exec(text);
+    if (m) suggestEngine(tab.linkedBrowser, m[0], "feature");
   }
 
   // ------------------------------------------------------------ downloads --
@@ -1455,7 +2002,10 @@
     "data:application/javascript;charset=utf-8," + encodeURIComponent(`(${problemFrameScript})();`);
   const onProblemMessage = msg => {
     const tab = gBrowser.getTabForBrowser(msg.target);
-    if (tab && !tab._hybrid && msg.data?.kind === "error") addProblem(tab, msg.data);
+    if (tab && !tab._hybrid && msg.data?.kind === "error") {
+      addProblem(tab, msg.data);
+      maybeSuggestForError(tab, msg.data.text);
+    }
   };
   try {
     window.messageManager.addMessageListener("hybrid:problem", onProblemMessage);
@@ -1551,6 +2101,431 @@
 
   function showProblems(tab) {
     fillProblems(tab).openPopup(engineButton, "bottomright topright", 0, 0, false, false);
+  }
+
+  // --------------------------------------------------------- saved logins --
+  // Firefox's password manager fills Gecko pages; it can't reach an engine's.
+  // Here a login Firefox has saved for exactly the page's origin is filled
+  // in when the user asks for it (the engine button's menu), into the page
+  // itself, never a frame. The script checks the origin again where it
+  // runs: the page may have moved on since the menu was opened.
+  function loginOrigin(tab) {
+    const origin = originOf(tab?._hybrid?.url || "");
+    return /^https?:\/\//.test(origin) ? origin : "";
+  }
+  async function savedLogins(tab) {
+    const origin = loginOrigin(tab);
+    if (!origin) return [];
+    try {
+      return (await Services.logins.searchLoginsAsync({ origin })).filter(l => l.origin === origin);
+    } catch (e) {
+      debug("saved logins not available", e);
+      return [];
+    }
+  }
+  const fillScript = (origin, username, password) => `(() => {
+    if (window.top !== window || window.location.origin !== ${JSON.stringify(origin)}) return { filled: 0, why: "another page" };
+    const usable = el => !el.disabled && !el.readOnly && el.getClientRects().length > 0;
+    const set = (el, value) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, value);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    };
+    const texts = root => [...root.querySelectorAll("input")].filter(
+      el => usable(el) && /^(text|email|tel|)$/.test((el.getAttribute("type") || "").toLowerCase()));
+    const pass = [...document.querySelectorAll("input[type=password]")].find(usable);
+    let user = null;
+    if (pass) {
+      // The field before the password, in the same form.
+      const before = texts(pass.form || document).filter(
+        el => el.compareDocumentPosition(pass) & Node.DOCUMENT_POSITION_FOLLOWING);
+      user = before[before.length - 1] || null;
+    } else {
+      // A sign-in that asks for the name first.
+      const all = texts(document);
+      user = all.find(el => /user|email|login/i.test((el.autocomplete || "") + el.name + el.id)) || (all.length === 1 ? all[0] : null);
+    }
+    const name = ${JSON.stringify(username)};
+    if (user && name) set(user, name);
+    if (pass) set(pass, ${JSON.stringify(password)});
+    return { filled: (user && name ? 1 : 0) + (pass ? 1 : 0), password: !!pass };
+  })()`;
+  async function fillLogin(tab, login) {
+    const origin = loginOrigin(tab);
+    if (!origin || !login || login.origin !== origin) return { filled: 0, why: "no login for this page" };
+    const result = await evalIn(tab, fillScript(origin, login.username || "", login.password || ""), 3000);
+    return result && typeof result === "object" ? result : { filled: 0, why: "no answer from the page" };
+  }
+
+  // -------------------------------------------------------- layout, compared --
+  // For a compared page: the same script measures every element's box in
+  // each engine, and the boxes are set side by side. An element is named by
+  // a selector that finds it again (so it can be pointed out in each tab).
+  // Sizes are compared, since a box that grows pushes everything after it
+  // down the page: that would list the whole page as different.
+  const MEASURE = `(() => {
+    const out = [];
+    const name = el => {
+      const parts = [];
+      for (let e = el; e && e.nodeType === 1 && e !== document.documentElement; e = e.parentElement) {
+        if (e.id && /^[A-Za-z][\\w-]*$/.test(e.id) && document.querySelectorAll("#" + e.id).length === 1) {
+          parts.unshift("#" + e.id);
+          break;
+        }
+        let n = 1;
+        for (let p = e.previousElementSibling; p; p = p.previousElementSibling) if (p.localName === e.localName) n++;
+        parts.unshift(e.localName + ":nth-of-type(" + n + ")");
+      }
+      return parts.join(" > ") || "html";
+    };
+    const skip = /^(script|style|link|meta|noscript|template|br|wbr|option|source|track|head|title)$/;
+    const sx = window.scrollX, sy = window.scrollY;
+    const all = document.body ? document.body.querySelectorAll("*") : [];
+    let skipped = 0;
+    for (const el of all) {
+      if (skip.test(el.localName)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 1 || r.height < 1) continue;
+      if (out.length >= 1500) { skipped++; continue; }
+      out.push([name(el), Math.round(r.left + sx), Math.round(r.top + sy), Math.round(r.width), Math.round(r.height)]);
+    }
+    return {
+      url: location.href,
+      width: document.documentElement.clientWidth,
+      height: document.documentElement.scrollHeight,
+      items: out,
+      skipped,
+    };
+  })()`;
+  const LAYOUT_TOLERANCE = 3; // CSS pixels
+  const LAYOUT_LIST = 40;
+
+  function engineOf(tab) {
+    return tab._hybrid?.engine || "gecko";
+  }
+  function membersOf(tab) {
+    const group = groupOf(tab);
+    const order = t => ENGINE_ORDER.indexOf(engineOf(t));
+    return group ? [...group.tabs].sort((a, b) => order(a) - order(b)) : [tab];
+  }
+
+  async function layoutDiff(tab) {
+    const members = membersOf(tab);
+    const measured = await Promise.all(members.map(t => evalIn(t, MEASURE, 8000)));
+    const engines = {};
+    const boxes = {}; // engine -> Map(selector -> [x, y, w, h])
+    members.forEach((t, i) => {
+      const m = measured[i];
+      const ok = m && Array.isArray(m.items);
+      const engine = engineOf(t);
+      engines[engine] = ok
+        ? { url: String(m.url || "").slice(0, 2000), width: m.width | 0, height: m.height | 0, elements: m.items.length, skipped: m.skipped | 0 }
+        : { failed: true };
+      if (!ok) return;
+      boxes[engine] = new Map();
+      for (const it of m.items) {
+        if (Array.isArray(it) && typeof it[0] === "string" && it.length === 5 && it.slice(1).every(Number.isFinite)) {
+          boxes[engine].set(it[0].slice(0, 500), it.slice(1));
+        }
+      }
+    });
+    const names = Object.keys(boxes);
+    const result = { engines, sizes: [], missing: [], moved: 0, compared: names };
+    if (names.length < 2) return result;
+    const all = new Set();
+    for (const e of names) for (const k of boxes[e].keys()) all.add(k);
+    for (const selector of all) {
+      const per = Object.fromEntries(names.map(e => [e, boxes[e].get(selector) || null]));
+      const have = names.filter(e => per[e]);
+      if (have.length < names.length) {
+        result.missing.push({ selector, boxes: per });
+        continue;
+      }
+      const span = i => Math.max(...have.map(e => per[e][i])) - Math.min(...have.map(e => per[e][i]));
+      // Widths: engines' scrollbars take different amounts of the window,
+      // so an element as wide as its page is a few pixels wider in one
+      // engine than another. That isn't the page being laid out
+      // differently: a width counts as the same if it is the same number,
+      // or the same distance from the page's own width.
+      const gaps = have.map(e => per[e][2] - engines[e].width);
+      const width = Math.min(span(2), Math.max(...gaps) - Math.min(...gaps));
+      const size = Math.max(width, span(3));
+      if (size > LAYOUT_TOLERANCE) result.sizes.push({ selector, boxes: per, by: size });
+      else if (Math.max(span(0), span(1)) > LAYOUT_TOLERANCE) result.moved++;
+    }
+    result.sizes.sort((a, b) => b.by - a.by);
+    result.sizeCount = result.sizes.length;
+    result.missingCount = result.missing.length;
+    result.sizes = result.sizes.slice(0, LAYOUT_LIST);
+    result.missing = result.missing.slice(0, LAYOUT_LIST);
+    return result;
+  }
+
+  // Scroll to an element in every compared tab and outline it for a moment.
+  function pointOut(tab, selector) {
+    const code = `(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return false;
+      el.scrollIntoView({ block: "center" });
+      const was = el.style.outline;
+      el.style.outline = "3px solid #e0218a";
+      setTimeout(() => { el.style.outline = was; }, 3000);
+      return true;
+    })()`;
+    return Promise.all(membersOf(tab).map(t => evalIn(t, code, 3000)));
+  }
+
+  let layoutPanel = null;
+  const boxText = b => (b ? `${b[2]}×${b[3]} at ${b[0]},${b[1]}` : "not there");
+  function fillLayout(tab, diff) {
+    if (!layoutPanel) {
+      layoutPanel = document.createXULElement("panel");
+      layoutPanel.id = "hybrid-layout-panel";
+      layoutPanel.setAttribute("type", "arrow");
+      (document.getElementById("mainPopupSet") || document.documentElement).append(layoutPanel);
+    }
+    const el = (name, text, style) => {
+      const node = document.createElementNS(HTML_NS, name);
+      if (text !== undefined) node.textContent = text;
+      if (style) node.setAttribute("style", style);
+      return node;
+    };
+    const box = el("div", undefined, "width: 620px; max-height: 460px; overflow: auto; padding: 10px; font: message-box;");
+    const head = el("div", undefined, "margin-bottom: 8px;");
+    for (const [engine, info] of Object.entries(diff.engines)) {
+      head.append(el("div", info.failed
+        ? `${LABEL[engine]}: couldn’t be measured`
+        : `${LABEL[engine]}: ${info.elements} elements, page ${info.width}×${info.height}` +
+          (info.skipped ? ` (${info.skipped} more not measured)` : "")));
+    }
+    box.append(head);
+    const section = (title, list, total) => {
+      const s = el("div", undefined, "margin-bottom: 10px;");
+      s.append(el("div", title, "font-weight: bold; margin-bottom: 4px;"));
+      for (const d of list) {
+        const row = el("div", undefined, "margin: 0 0 6px 8px; overflow-wrap: anywhere;");
+        row.className = "hybrid-layout-diff";
+        const show = el("button", "Show", "float: right; margin-left: 8px;");
+        show.addEventListener("click", () => pointOut(tab, d.selector));
+        row.append(show, el("div", d.selector, "font-family: monospace;"));
+        for (const [engine, b] of Object.entries(d.boxes)) row.append(el("div", `${LABEL[engine]}: ${boxText(b)}`, "opacity: 0.8; font-size: 90%;"));
+        s.append(row);
+      }
+      if (total > list.length) s.append(el("div", `and ${total - list.length} more`, "margin-left: 8px; opacity: 0.7;"));
+      box.append(s);
+    };
+    if (diff.compared.length < 2) {
+      box.append(el("div", "Compare the page in more than one engine first (Compare in All Engines)."));
+    } else if (!diff.sizeCount && !diff.missingCount) {
+      box.append(el("div", diff.moved
+        ? `Every element is the same size in each engine; ${diff.moved} sit in a different place.`
+        : "Every element has the same box in each engine.", "font-weight: bold;"));
+    } else {
+      if (diff.sizeCount) section(`Different size (${diff.sizeCount})`, diff.sizes, diff.sizeCount);
+      if (diff.missingCount) section(`Not in every engine (${diff.missingCount})`, diff.missing, diff.missingCount);
+      if (diff.moved) box.append(el("div", `${diff.moved} more are the same size but in a different place.`, "opacity: 0.8;"));
+    }
+    layoutPanel.replaceChildren(box);
+    return layoutPanel;
+  }
+  async function showLayout(tab) {
+    const diff = await layoutDiff(tab);
+    fillLayout(tab, diff).openPopup(engineButton, "bottomright topright", 0, 0, false, false);
+    return diff;
+  }
+
+  // ---- compared tabs scrolled together: the one being looked at leads.
+  let scrollTimer = null;
+  function setScrollTogether(tab, on) {
+    const group = groupOf(tab);
+    if (!group) return false;
+    group.scrollTogether = !!on;
+    group.lastShare = -1;
+    if (on && !scrollTimer) scrollTimer = window.setInterval(scrollTick, 400);
+    return group.scrollTogether;
+  }
+  let scrollBusy = false;
+  async function scrollTick() {
+    const leader = gBrowser.selectedTab;
+    const group = groupOf(leader);
+    if (!group?.scrollTogether || scrollBusy) return;
+    scrollBusy = true;
+    try {
+      const share = await evalIn(leader, SCROLL_GET, 1000);
+      if (typeof share !== "number" || !(share >= 0 && share <= 1)) return;
+      if (Math.abs(share - group.lastShare) < 0.002) return;
+      group.lastShare = share;
+      for (const t of group.tabs) if (t !== leader && !t.closing) evalIn(t, scrollSet(share), 1000);
+    } finally {
+      scrollBusy = false;
+    }
+  }
+
+  // ---- a compared page, written down: what each engine is, what went
+  // wrong in each, and where their layouts differ. Saved as JSON beside
+  // Firefox's downloads, to attach to a bug report.
+  async function saveReport(tab) {
+    const members = membersOf(tab);
+    const status = HybridHost.status();
+    const report = {
+      generated: new Date().toISOString(),
+      by: "HybridFox",
+      page: addressOf(tab),
+      engines: {},
+      layout: await layoutDiff(tab),
+    };
+    for (const t of members) {
+      const engine = engineOf(t);
+      report.engines[engine] = {
+        version: engine === "gecko" ? `Firefox ${Services.appinfo.version}` : status.engines[engine]?.version || "",
+        address: addressOf(t),
+        problems: problemsOf(t).slice(0, MAX_PROBLEMS),
+      };
+    }
+    const { Downloads } = ChromeUtils.importESModule("resource://gre/modules/Downloads.sys.mjs");
+    const dir = await Downloads.getPreferredDownloadsDirectory();
+    let host = "page";
+    try {
+      host = new URL(report.page).host.replace(/[^\w.-]/g, "_") || host;
+    } catch (e) {}
+    const stamp = report.generated.replace(/[-:]/g, "").replace(/\..*/, "").replace("T", "-");
+    const path = PathUtils.join(dir, `hybridfox-compare-${host}-${stamp}.json`);
+    await IOUtils.makeDirectory(dir, { ignoreExisting: true });
+    await IOUtils.writeUTF8(path, JSON.stringify(report, null, 2));
+    log("comparison report saved:", path);
+    const entry = {
+      value: `hybrid-report-${Date.now()}`,
+      box: gBrowser.getNotificationBox(tab.linkedBrowser),
+      state: "done",
+      bar: null,
+    };
+    showDownloadBar(entry, "Comparison report saved.", "PRIORITY_INFO_MEDIUM", [
+      { label: "Show in Folder", accessKey: "S", callback: () => revealFile(path) },
+    ], DOWNLOAD_BAR_SECONDS);
+    return path;
+  }
+
+  // ------------------------------------------------- engines and site rules --
+  // One place to see what this install is running and what it has been told
+  // about sites: the engines (version, sandbox), how old the pinned builds
+  // are, and the lists that are otherwise only reachable a tab at a time.
+  let statusPanel = null;
+  function fillStatus() {
+    if (!statusPanel) {
+      statusPanel = document.createXULElement("panel");
+      statusPanel.id = "hybrid-status-panel";
+      statusPanel.setAttribute("type", "arrow");
+      (document.getElementById("mainPopupSet") || document.documentElement).append(statusPanel);
+    }
+    const el = (name, text, style) => {
+      const node = document.createElementNS(HTML_NS, name);
+      if (text !== undefined) node.textContent = text;
+      if (style) node.setAttribute("style", style);
+      return node;
+    };
+    const st = HybridHost.status();
+    const box = el("div", undefined, "width: 560px; max-height: 480px; overflow: auto; padding: 10px; font: message-box;");
+    const heading = text => box.append(el("div", text, "font-weight: bold; margin: 8px 0 4px;"));
+    const line = (text, style) => {
+      const node = el("div", text, "margin-left: 8px; overflow-wrap: anywhere;" + (style || ""));
+      box.append(node);
+      return node;
+    };
+
+    heading("Engines");
+    line(`Gecko: Firefox ${Services.appinfo.version}`).className = "hybrid-status-engine";
+    for (const [name, e] of Object.entries(st.engines)) {
+      const state = !e.installed ? "not installed" : e.failure ? "stopped" : e.running ? "running" : "not running";
+      const parts = [state];
+      if (e.version) parts.push(e.version);
+      if (e.sandbox === false) parts.push("no sandbox");
+      if (e.sandbox === true) parts.push("sandboxed");
+      if (e.persistent) parts.push("site storage kept between sessions");
+      line(`${e.label}: ${parts.join(" · ")}`).className = "hybrid-status-engine";
+    }
+    if (st.pins.pinned) {
+      line(
+        `Set up with Firefox ${st.pins.firefox} and Chromium (CEF) ${st.pins.cef.split("+")[0]}, pinned ${st.pins.ageDays} days ago (${st.pins.pinned}).`,
+        "margin-top: 4px;"
+      );
+    }
+    if (st.stale) {
+      line(
+        "Chromium’s engine here is missing the security fixes released since then. Update with ./setup.sh --update.",
+        "color: #b3261e; font-weight: bold;"
+      ).className = "hybrid-status-stale";
+    }
+    const keep = el("label", undefined, "display: block; margin: 6px 0 0 8px;");
+    const check = el("input");
+    check.type = "checkbox";
+    check.id = "hybrid-keep-data";
+    check.checked = st.keepEngineData;
+    check.disabled = st.keepEngineDataOverridden;
+    check.addEventListener("change", () => HybridHost.setKeepEngineData(check.checked));
+    keep.append(
+      check,
+      " Keep Chromium’s site storage between sessions (from the next time it starts)" +
+        (st.keepEngineDataOverridden ? " — off while Firefox clears site data when it closes" : "")
+    );
+    box.append(keep);
+
+    const list = (title, items, describe, remove) => {
+      heading(title);
+      if (!items.length) {
+        line("None", "opacity: 0.7;");
+        return;
+      }
+      for (const item of items) {
+        const row = line(undefined);
+        row.className = "hybrid-status-row";
+        const button = el("button", "Remove", "float: right;");
+        button.disabled = isPrivate;
+        button.addEventListener("click", () => {
+          remove(item);
+          fillStatus();
+        });
+        row.append(button, el("span", describe(item)));
+      }
+    };
+    const rules = getRules();
+    list("Sites opened with another engine", Object.keys(rules).sort(),
+      site => `${site} → ${MENU_LABEL[ruleFor(site)] || rules[site]}`, site => setRule(site, null));
+    list("Sign-ins kept separate from Firefox", HybridHost.separateSites(), site => site, site => setSeparate(site, false));
+    list("Sites where Firefox identifies as Chrome", [...uaSites()].sort(), site => site, site => setUASite(site, false));
+    statusPanel.replaceChildren(box);
+    return statusPanel;
+  }
+  function showStatus() {
+    fillStatus().openPopup(engineButton, "bottomright topright", 0, 0, false, false);
+  }
+
+  // A pinned Chromium that has gone without updates for long: said once
+  // per window, on the first Chromium tab, and always in the status panel.
+  let staleSaid = false;
+  function maybeSayStale(tab, engine) {
+    if (staleSaid || engine !== "blink") return;
+    const st = HybridHost.status();
+    if (!st.stale) return;
+    staleSaid = true;
+    window.setTimeout(async () => {
+      if (tab.closing || !tab.linkedBrowser) return;
+      try {
+        const box = gBrowser.getNotificationBox(tab.linkedBrowser);
+        const bar = await box.appendNotification(
+          "hybrid-stale",
+          {
+            label:
+              `Chromium’s engine in this install was pinned ${st.pins.ageDays} days ago and is missing the ` +
+              "security fixes released since. Update with ./setup.sh --update.",
+            priority: box.PRIORITY_WARNING_MEDIUM,
+          },
+          [{ label: "Details", accessKey: "D", callback: () => showStatus() }]
+        );
+        if (bar) bar.timeout = Date.now() + 120000;
+      } catch (e) {
+        log("could not show the update notice", e);
+      }
+    }, 2000);
   }
 
   // ---------------------------------------------------- comparing engines --
@@ -1793,7 +2768,7 @@
       item.setAttribute("type", "radio");
       item.setAttribute("engine", engine);
       item.setAttribute("label", MENU_LABEL[engine]);
-      item.addEventListener("command", () => switchEngine(getTab(), engine));
+      item.addEventListener("command", () => switchEngine(getTab(), engine, undefined, { manual: true }));
       popup.append(item);
     }
     popup.append(document.createXULElement("menuseparator"));
@@ -1826,11 +2801,61 @@
   devtoolsItem.id = "hybrid-devtools-item";
   devtoolsItem.addEventListener("command", () => openDevTools(gBrowser.selectedTab));
   buttonMenu.append(devtoolsItem);
+  const menuItem = (id, label, action, type) => {
+    const item = document.createXULElement("menuitem");
+    item.id = id;
+    item.setAttribute("label", label);
+    if (type) item.setAttribute("type", type);
+    item.addEventListener("command", action);
+    buttonMenu.append(item);
+    return item;
+  };
+  const findItem = menuItem("hybrid-find-item", "Find in Page…", () => openFind(gBrowser.selectedTab));
+  const printItem = menuItem("hybrid-print-item", "Print…", () => printEngineTab(gBrowser.selectedTab));
+  const fillMenu = document.createXULElement("menu");
+  fillMenu.id = "hybrid-fill-login";
+  fillMenu.setAttribute("label", "Fill Saved Login");
+  const fillPopup = document.createXULElement("menupopup");
+  fillMenu.append(fillPopup);
+  buttonMenu.append(fillMenu);
+  buttonMenu.append(document.createXULElement("menuseparator"));
+  const layoutItem = menuItem("hybrid-layout-item", "Compare Layout…", () => showLayout(gBrowser.selectedTab));
+  const scrollItem = menuItem(
+    "hybrid-scroll-item",
+    "Scroll Compared Tabs Together",
+    () => setScrollTogether(gBrowser.selectedTab, !groupOf(gBrowser.selectedTab)?.scrollTogether),
+    "checkbox"
+  );
+  const reportItem = menuItem("hybrid-report-item", "Save Comparison Report", () =>
+    saveReport(gBrowser.selectedTab).catch(e => log("could not save the comparison report", e))
+  );
+  buttonMenu.append(document.createXULElement("menuseparator"));
+  menuItem("hybrid-status-item", "Engines and Site Rules…", () => showStatus());
   buttonMenu.addEventListener("popupshowing", e => {
     if (e.target !== buttonMenu) return;
-    const engine = gBrowser.selectedTab._hybrid?.engine;
-    devtoolsItem.hidden = !engine;
+    const tab = gBrowser.selectedTab;
+    const engine = tab._hybrid?.engine;
+    const group = groupOf(tab);
+    devtoolsItem.hidden = findItem.hidden = printItem.hidden = !engine;
     if (engine) devtoolsItem.setAttribute("label", DEVTOOLS_LABEL[engine]);
+    layoutItem.hidden = scrollItem.hidden = reportItem.hidden = !group;
+    scrollItem.toggleAttribute("checked", !!group?.scrollTogether);
+    // Logins Firefox has saved for this page's origin, looked up as the
+    // menu opens.
+    fillMenu.hidden = true;
+    if (engine && loginOrigin(tab)) {
+      savedLogins(tab).then(logins => {
+        if (!logins.length || gBrowser.selectedTab !== tab) return;
+        fillPopup.replaceChildren();
+        for (const login of logins.slice(0, 20)) {
+          const item = document.createXULElement("menuitem");
+          item.setAttribute("label", login.username || "(no user name)");
+          item.addEventListener("command", () => fillLogin(tab, login));
+          fillPopup.append(item);
+        }
+        fillMenu.hidden = false;
+      });
+    }
   });
   engineButton.append(buttonMenu);
   (document.getElementById("urlbar-container") || gURLBar.textbox).after(engineButton);
@@ -1856,8 +2881,20 @@
       "Engine tabs for this site get their own sign-ins: Firefox’s cookies for it aren’t shared with " +
         "other engines, and theirs don’t come back. They last until the browser closes."
     );
+    const uaItem = document.createXULElement("menuitem");
+    uaItem.id = "hybrid-ua-site";
+    uaItem.setAttribute("type", "checkbox");
+    uaItem.setAttribute(
+      "tooltiptext",
+      "Firefox tells this site it is Chrome. For sites that turn Firefox away by name; the page stays in Firefox’s engine."
+    );
+    uaItem.addEventListener("command", () => {
+      const tab = contextTab();
+      const site = siteOf(tab.linkedBrowser.currentURI?.spec || "");
+      identifyAsChrome(tab, site, !asChrome(tab, site));
+    });
     const sep = document.createXULElement("menuseparator");
-    tabMenu.prepend(menu, ruleItem, separateItem, sep);
+    tabMenu.prepend(menu, ruleItem, separateItem, uaItem, sep);
 
     const tabSite = tab => siteOf(tab._hybrid ? tab._hybrid.url : tab.linkedBrowser.currentURI?.spec || "");
     // The rule offered: the tab's own engine, or Chromium's for Gecko tabs.
@@ -1871,6 +2908,9 @@
       ruleItem.setAttribute("label", `Always Open ${site} with ${MENU_LABEL[engine]}`);
       ruleItem.toggleAttribute("checked", ruleFor(site) === engine);
       separateItem.hidden = !site || isPrivate;
+      uaItem.hidden = !site || !!tab._hybrid;
+      uaItem.setAttribute("label", `Identify as Chrome on ${site}`);
+      uaItem.toggleAttribute("checked", asChrome(tab, site));
       separateItem.setAttribute("label", `Keep ${site} Sign-ins Separate from Firefox`);
       separateItem.toggleAttribute("checked", HybridHost.isSeparate(site));
     });
@@ -1987,6 +3027,19 @@
       case "devtools":
         openDevTools(gBrowser.selectedTab);
         break;
+      case "find":
+        openFind(gBrowser.selectedTab);
+        break;
+      case "find-next":
+      case "find-previous": {
+        const tab = gBrowser.selectedTab;
+        if (tab._hybridFind?.text) findIn(tab, true, key === "find-next");
+        else openFind(tab);
+        break;
+      }
+      case "print":
+        printEngineTab(gBrowser.selectedTab);
+        break;
     }
   }
 
@@ -2001,11 +3054,21 @@
       }
       // F12 / Ctrl+Shift+I on an engine tab: the engine's tools, not
       // Firefox's (which would open on the placeholder).
-      const tools = e.key === "F12" || (e.ctrlKey && e.shiftKey && !e.altKey && e.code === "KeyI");
-      if (tools && gBrowser.selectedTab._hybrid) {
+      const tab = gBrowser.selectedTab;
+      if (!tab._hybrid) return;
+      const ctrl = e.ctrlKey && !e.altKey && !e.metaKey;
+      let action = null;
+      if (e.key === "F12" || (ctrl && e.shiftKey && e.code === "KeyI")) action = () => openDevTools(tab);
+      else if (ctrl && !e.shiftKey && e.code === "KeyF") action = () => openFind(tab);
+      else if (e.key === "F3" || (ctrl && e.code === "KeyG")) {
+        action = () => (tab._hybridFind?.text ? findIn(tab, true, !e.shiftKey) : openFind(tab));
+      } else if (ctrl && !e.shiftKey && e.code === "KeyP") action = () => printEngineTab(tab);
+      // Firefox's own would act on the placeholder (its tools, its find
+      // bar, a print of a blank page).
+      if (action) {
         e.preventDefault();
         e.stopPropagation();
-        openDevTools(gBrowser.selectedTab);
+        action();
       }
     },
     true
@@ -2040,7 +3103,9 @@
     if (m) suggestEngine(browser, m[0]);
   }
 
-  async function suggestEngine(browser, phrase) {
+  // |why|: "refusal" (the page says it wants another browser) or "feature"
+  // (it tried to use something only Chromium has; |phrase| names it).
+  async function suggestEngine(browser, phrase, why = "refusal") {
     const tab = gBrowser.getTabForBrowser(browser);
     if (!tab || tab._hybrid) return;
     const site = siteOf(browser.currentURI?.spec || "");
@@ -2048,7 +3113,13 @@
     const box = gBrowser.getNotificationBox(browser);
     if (box.getNotificationWithValue("hybrid-compat")) return;
     log("site may not support Gecko:", site, "- page says:", phrase);
-    const buttons = [{ label: "Open in Chromium", accessKey: "O", callback: () => switchEngine(tab, "blink") }];
+    const buttons = [];
+    // A page that only dislikes the browser's name may be content with
+    // another name: tried first, since the page then stays in Firefox.
+    if (why === "refusal" && !isAsChrome(tab)) {
+      buttons.push({ label: "Identify as Chrome", accessKey: "I", callback: () => identifyAsChrome(tab, site, true) });
+    }
+    buttons.push({ label: "Open in Chromium", accessKey: "O", callback: () => switchEngine(tab, "blink") });
     if (!isPrivate) {
       buttons.push({
         label: `Always for ${site}`,
@@ -2063,7 +3134,12 @@
       await box.appendNotification(
         "hybrid-compat",
         {
-          label: `${site} may not support Firefox’s engine. Open it with Chromium’s engine instead?`,
+          label:
+            why === "feature"
+              ? `${site} uses something Firefox’s engine doesn’t have (${phrase}). Open it with Chromium’s engine instead?`
+              : isAsChrome(tab)
+              ? `${site} still may not support Firefox’s engine. Open it with Chromium’s engine instead?`
+              : `${site} may not support Firefox. Have Firefox identify as Chrome there, or open it with Chromium’s engine?`,
           priority: box.PRIORITY_INFO_HIGH,
         },
         buttons
@@ -2093,6 +3169,7 @@
     const tab = e.target;
     waitingForSandbox.delete(tab);
     leaveGroup(tab);
+    if (tab._hybridPrintFile) IOUtils.remove(tab._hybridPrintFile).catch(() => {});
     const h = tab._hybrid;
     if (!h) return;
     send(h.engine, { cmd: "close", id: h.id });
@@ -2163,6 +3240,9 @@
             engine: h ? h.engine : "gecko",
             id: h?.id ?? null,
             jar: h?.jar ?? null,
+            ruleSite: h?.ruleSite ?? null,
+            asChrome: isAsChrome(tab),
+            pending: tab.hasAttribute("pending"),
             url: h ? h.url : tab.linkedBrowser.currentURI?.spec,
             title: h ? h.title : tab.label,
             loading: h ? h.loading : tab.hasAttribute("busy"),
@@ -2260,6 +3340,65 @@
       setSeparate: (site, on) => setSeparate(site, on),
       separateSites: () => HybridHost.separateSites(),
       probe: (url, type) => probe({ id: gBrowser.selectedTab._hybrid?.id, url, type }),
+      // As the engine menu and Ctrl+Alt+E do it.
+      manualSwitch: (engine, index) => switchEngine(tabAt(index), engine, undefined, { manual: true }),
+      cycle: index => cycleEngine(tabAt(index)),
+      bars(index) {
+        const box = gBrowser.getNotificationBox(tabAt(index).linkedBrowser);
+        return box.allNotifications.map(n => n.getAttribute("value") || "");
+      },
+      eval: (index, code, gesture) => evalIn(tabAt(index), code, 5000, !!gesture),
+      // The find bar under an engine tab.
+      find(index, text, next, forward = true) {
+        const tab = tabAt(index);
+        if (!openFind(tab)) return false;
+        tab._hybridFind.input.value = text;
+        findIn(tab, !!next, forward);
+        return true;
+      },
+      findState(index) {
+        const f = tabAt(index)._hybridFind;
+        return f ? { text: f.text, label: f.label.textContent, count: f.count ?? null } : null;
+      },
+      closeFind: index => closeFind(tabAt(index), true),
+      print: index => printEngineTab(tabAt(index)),
+      layoutDiff: index => layoutDiff(tabAt(index)),
+      layoutPanel: async index => {
+        const tab = tabAt(index);
+        const panel = fillLayout(tab, await layoutDiff(tab));
+        return [...panel.querySelectorAll(".hybrid-layout-diff")].map(r => r.textContent);
+      },
+      pointOut: (index, selector) => pointOut(tabAt(index), selector),
+      scrollTogether: (index, on) => setScrollTogether(tabAt(index), on),
+      saveReport: index => saveReport(tabAt(index)),
+      status: () => HybridHost.status(),
+      statusPanel() {
+        const panel = fillStatus();
+        return {
+          engines: [...panel.querySelectorAll(".hybrid-status-engine")].map(e => e.textContent),
+          rows: [...panel.querySelectorAll(".hybrid-status-row")].map(r => r.querySelector("span").textContent),
+          stale: !!panel.querySelector(".hybrid-status-stale"),
+        };
+      },
+      removeInStatusPanel(text) {
+        const row = [...fillStatus().querySelectorAll(".hybrid-status-row")].find(r => r.querySelector("span").textContent === text);
+        if (!row) return false;
+        row.querySelector("button").click();
+        return true;
+      },
+      logins: async index => (await savedLogins(tabAt(index))).map(l => l.username),
+      fillLogin: async (index, username) => {
+        const tab = tabAt(index);
+        const login = (await savedLogins(tab)).find(l => l.username === username);
+        return fillLogin(tab, login);
+      },
+      identifyAsChrome(index, on) {
+        const tab = tabAt(index);
+        identifyAsChrome(tab, siteOf(tab.linkedBrowser.currentURI?.spec || ""), on);
+      },
+      uaSites: () => [...uaSites()].sort(),
+      switchCounts: () => switchCounts(),
+      insideDialogOpen: () => insideDialogOpen(),
       // Downloads engines reported (the last 50 events), and the bars shown.
       downloads: () => downloadLog.slice(),
       downloadBars(index) {
@@ -2277,8 +3416,31 @@
     };
   }
 
+  // Firefox dialogs drawn inside the window (a tab's own prompts, a dialog
+  // over the whole window) would be behind the engine view, which is a
+  // window of its own on top of the content area. Looked for on the same
+  // tick as the geometry; the view hides while one is open.
+  function insideDialogOpen() {
+    try {
+      if (document.getElementById("window-modal-dialog")?.open) return true;
+      const container = gBrowser.getBrowserContainer(gBrowser.selectedBrowser);
+      for (const stack of container.querySelectorAll(".dialogStack")) {
+        if (!stack.hidden && stack.getBoundingClientRect().height > 0) return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+  let dialogOverlay = false;
+  function tick() {
+    const open = insideDialogOpen();
+    if (open !== dialogOverlay) {
+      dialogOverlay = open;
+      syncVisibility();
+    }
+    syncGeometry();
+  }
   window.addEventListener("resize", syncGeometry);
-  window.setInterval(syncGeometry, 150);
+  window.setInterval(tick, 150);
   window.addEventListener("unload", () => HybridHost.unregisterWindow(winId));
 
   winId = HybridHost.registerWindow(

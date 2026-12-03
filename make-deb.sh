@@ -46,7 +46,12 @@ APP="$PKG/opt/hybridfox"
 say "Staging files"
 mkdir -p "$APP/engine/build" "$APP/third_party" "$PKG/DEBIAN" "$PKG/usr/bin" \
   "$PKG/usr/share/applications" "$PKG/usr/share/icons/hicolor/scalable/apps"
-cp -a "$ROOT/hybridfox" "$ROOT/shell" "$ROOT/README.md" "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$APP/"
+cp -a "$ROOT/hybridfox" "$ROOT/shell" "$ROOT/README.md" "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" \
+  "$ROOT/SECURITY.md" "$ROOT/versions.json" "$APP/"
+# What lets Chromium's sandbox work where user namespaces are restricted
+# (installed by the postinst below).
+mkdir -p "$APP/scripts"
+cp -a "$ROOT/scripts/apparmor.sh" "$APP/scripts/"
 # The bundled engines' own licence texts.
 mkdir -p "$APP/licenses"
 cp "$ROOT/third_party/cef/LICENSE.txt" "$APP/licenses/CEF-LICENSE.txt"
@@ -65,6 +70,10 @@ fi
 rm -f "$APP/engine/build/out/chrome-sandbox"
 cp "$ROOT/engine/build/out/chrome-sandbox" "$APP/engine/build/out/chrome-sandbox"
 chmod 4755 "$APP/engine/build/out/chrome-sandbox"
+# The package can't update itself whatever Firefox it holds: /opt isn't the
+# user's to write to. Updates are a new package. (A copy, not the hard link.)
+rm -f "$APP/third_party/firefox/distribution/policies.json"
+install -Dm644 "$ROOT/shell/policies.json" "$APP/third_party/firefox/distribution/policies.json"
 ln -s /opt/hybridfox/hybridfox "$PKG/usr/bin/hybridfox"
 
 cat > "$PKG/usr/share/applications/hybridfox.desktop" <<'EOF'
@@ -120,11 +129,29 @@ if [ -f "$SANDBOX" ]; then
   chown root:root "$SANDBOX"
   chmod 4755 "$SANDBOX"
 fi
+# Where AppArmor restricts user namespaces (Ubuntu 23.10 and later), allow
+# them for the Chromium engine host, as the distribution does for its own
+# browsers. Chromium's sandbox then works without the setuid helper above.
+sh /opt/hybridfox/scripts/apparmor.sh install /opt/hybridfox || true
 command -v update-desktop-database >/dev/null && update-desktop-database -q /usr/share/applications || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q /usr/share/icons/hicolor || true
 exit 0
 EOF
 chmod 755 "$PKG/DEBIAN/postinst"
+
+cat > "$PKG/DEBIAN/postrm" <<'POSTRM'
+#!/bin/sh
+set -e
+PROFILE=/etc/apparmor.d/hybridfox-chromium
+if [ "$1" = remove ] || [ "$1" = purge ]; then
+  if [ -f "$PROFILE" ]; then
+    command -v apparmor_parser >/dev/null && apparmor_parser -R "$PROFILE" 2>/dev/null || true
+    rm -f "$PROFILE"
+  fi
+fi
+exit 0
+POSTRM
+chmod 755 "$PKG/DEBIAN/postrm"
 
 say "Building $(basename "$OUT") (compressing about 2 GB, this takes a few minutes)"
 if dpkg-deb --help 2>&1 | grep -q zstd; then COMP=(-Zzstd -z9); else COMP=(-Zxz -z6); fi

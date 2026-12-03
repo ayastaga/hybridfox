@@ -892,6 +892,143 @@ static void on_download_started(WebKitWebContext *context, WebKitDownload *d, gp
   g_signal_connect(d, "finished", G_CALLBACK(on_download_finished), NULL);
 }
 
+/* ------------------------------------------------------------------ eval -- */
+/* The shell runs a script in a tab's page and gets its value back, as JSON
+ * text: to compare layouts between engines, keep the scroll position across
+ * an engine switch, fill a saved login. */
+
+#define MAX_EVAL_RESULT (2 * 1024 * 1024)
+
+typedef struct {
+  int tab, req;
+} EvalWait;
+
+static void eval_finished(GObject *src, GAsyncResult *res, gpointer user) {
+  EvalWait *w = user;
+  JSCValue *v = webkit_web_view_call_async_javascript_function_finish(WEBKIT_WEB_VIEW(src), res, NULL);
+  char *json = v && jsc_value_is_string(v) ? jsc_value_to_string(v) : NULL;
+  gboolean ok = json && strlen(json) <= MAX_EVAL_RESULT;
+  JsonBuilder *b = event("eval-result", w->tab);
+  add_int(b, "req", w->req);
+  add_bool(b, "ok", ok);
+  add_str(b, "json", ok ? json : "");
+  emit(b);
+  g_free(json);
+  if (v) g_object_unref(v);
+  g_free(w);
+}
+
+static void eval_in_view(WebKitWebView *view, int tab, int req, const char *code) {
+  EvalWait *w = g_new0(EvalWait, 1);
+  w->tab = tab;
+  w->req = req;
+  /* The value as JSON text, whatever it is, once any promise has settled. */
+  char *body = g_strdup_printf("return JSON.stringify(await (%s)) ?? 'null';", code);
+  webkit_web_view_call_async_javascript_function(view, body, -1, NULL, NULL, NULL, NULL, eval_finished, w);
+  g_free(body);
+}
+
+/* ---------------------------------------------------------- find in page -- */
+
+static void emit_find(WebKitFindController *fc, guint count) {
+  Tab *t = tab_for_view(webkit_find_controller_get_web_view(fc));
+  if (!t) return;
+  JsonBuilder *b = event("find", t->id);
+  add_int(b, "count", count);
+  add_int(b, "active", 0); /* WebKit doesn't say which match is selected */
+  add_bool(b, "final", TRUE);
+  emit(b);
+}
+static void on_found_text(WebKitFindController *fc, guint count, gpointer u) { emit_find(fc, count); }
+static void on_find_failed(WebKitFindController *fc, gpointer u) { emit_find(fc, 0); }
+
+/* -------------------------------------------------------------- printing -- */
+/* A page is printed by writing it out as a PDF, which Firefox then opens and
+ * prints: its print dialog, its printers. */
+
+static void emit_printed(WebKitPrintOperation *op, gboolean ok) {
+  if (g_object_get_data(G_OBJECT(op), "hybrid-reported")) return;
+  g_object_set_data(G_OBJECT(op), "hybrid-reported", GINT_TO_POINTER(1));
+  JsonBuilder *b = event("printed", GPOINTER_TO_INT(g_object_get_data(G_OBJECT(op), "hybrid-tab")));
+  add_str(b, "path", g_object_get_data(G_OBJECT(op), "hybrid-path"));
+  add_bool(b, "ok", ok);
+  emit(b);
+}
+static void on_print_failed(WebKitPrintOperation *op, GError *err, gpointer u) { emit_printed(op, FALSE); }
+static void on_print_finished(WebKitPrintOperation *op, gpointer u) {
+  emit_printed(op, TRUE); /* after "failed" too; reported once */
+  g_object_unref(op);
+}
+
+static void print_to_pdf(Tab *t, const char *path) {
+  char *uri = g_path_is_absolute(path) ? g_filename_to_uri(path, NULL, NULL) : NULL;
+  if (!uri) {
+    JsonBuilder *b = event("printed", t->id);
+    add_str(b, "path", path);
+    add_bool(b, "ok", FALSE);
+    emit(b);
+    return;
+  }
+  WebKitPrintOperation *op = webkit_print_operation_new(t->view);
+  GtkPrintSettings *ps = gtk_print_settings_new();
+  /* GTK's own "printer" that writes a file; never the default printer,
+   * which would put the page on paper. Its name is translated. */
+  gtk_print_settings_set_printer(ps, g_dgettext("gtk30", "Print to File"));
+  gtk_print_settings_set(ps, GTK_PRINT_SETTINGS_OUTPUT_FILE_FORMAT, "pdf");
+  gtk_print_settings_set(ps, GTK_PRINT_SETTINGS_OUTPUT_URI, uri);
+  webkit_print_operation_set_print_settings(op, ps);
+  g_object_unref(ps);
+  g_free(uri);
+  g_object_set_data(G_OBJECT(op), "hybrid-tab", GINT_TO_POINTER(t->id));
+  g_object_set_data_full(G_OBJECT(op), "hybrid-path", g_strdup(path), g_free);
+  g_signal_connect(op, "failed", G_CALLBACK(on_print_failed), NULL);
+  g_signal_connect(op, "finished", G_CALLBACK(on_print_finished), NULL);
+  webkit_print_operation_print(op);
+}
+
+/* ---------------------------------------------------------- HTTP sign-in -- */
+/* A site (or proxy) asking for a name and password. Firefox asks the user
+ * and answers with an auth-reply command. */
+
+typedef struct {
+  int tab;
+  WebKitAuthenticationRequest *request;
+} AuthWait;
+static GHashTable *auths; /* req -> AuthWait* */
+static int next_auth = 1;
+
+static void auth_wait_free(gpointer p) {
+  AuthWait *a = p;
+  g_object_unref(a->request);
+  g_free(a);
+}
+
+static gboolean auth_of_tab(gpointer key, gpointer value, gpointer tab_id) {
+  AuthWait *a = value;
+  if (a->tab != GPOINTER_TO_INT(tab_id)) return FALSE;
+  webkit_authentication_request_cancel(a->request);
+  return TRUE;
+}
+
+static gboolean on_authenticate(WebKitWebView *v, WebKitAuthenticationRequest *request, gpointer u) {
+  Tab *t = tab_for_view(v);
+  if (!t) return FALSE;
+  int req = next_auth++;
+  AuthWait *a = g_new0(AuthWait, 1);
+  a->tab = t->id;
+  a->request = g_object_ref(request);
+  g_hash_table_insert(auths, GINT_TO_POINTER(req), a);
+  JsonBuilder *b = event("auth", t->id);
+  add_int(b, "req", req);
+  add_bool(b, "proxy", webkit_authentication_request_is_for_proxy(request));
+  add_str(b, "host", webkit_authentication_request_get_host(request));
+  add_int(b, "port", webkit_authentication_request_get_port(request));
+  add_str(b, "realm", webkit_authentication_request_get_realm(request));
+  add_str(b, "scheme", "");
+  emit(b);
+  return TRUE;
+}
+
 static void on_title(WebKitWebView *v, GParamSpec *p, gpointer u) {
   Tab *t = tab_for_view(v);
   if (!t) return;
@@ -1161,6 +1298,9 @@ static gboolean on_key(GtkWidget *w, GdkEventKey *e, gpointer u) {
   else if (k == GDK_KEY_F6) key = "f6";
   else if (k == GDK_KEY_F5) key = shift ? "shift+f5" : "f5";
   else if (k == GDK_KEY_F12 || (ctrl && shift && k == GDK_KEY_i)) key = "devtools";
+  else if (ctrl && !shift && !alt && k == GDK_KEY_f) key = "find";
+  else if (k == GDK_KEY_F3 || (ctrl && k == GDK_KEY_g)) key = shift ? "find-previous" : "find-next";
+  else if (ctrl && !shift && k == GDK_KEY_p) key = "print";
   else if (ctrl && k == GDK_KEY_r) key = shift ? "ctrl+shift+r" : "ctrl+r";
   else if (ctrl && (k == GDK_KEY_equal || k == GDK_KEY_plus || k == GDK_KEY_KP_Add)) key = "zoom-in";
   else if (ctrl && (k == GDK_KEY_minus || k == GDK_KEY_KP_Subtract)) key = "zoom-out";
@@ -1176,6 +1316,7 @@ static void destroy_tab(Tab *t, gboolean notify) {
   if (focused_tab == t->id) focused_tab = -1;
   int id = t->id;
   g_hash_table_foreach_remove(media_requests, media_request_of_tab, GINT_TO_POINTER(id));
+  g_hash_table_foreach_remove(auths, auth_of_tab, GINT_TO_POINTER(id));
   /* A signal the view still sends while it goes must not find this tab. */
   if (t->view) g_object_set_data(G_OBJECT(t->view), "hybrid-tab", NULL);
   if (t->plug) gtk_widget_destroy(t->plug);
@@ -1221,6 +1362,10 @@ static void wire_view(Tab *t) {
   g_signal_connect(t->view, "key-press-event", G_CALLBACK(on_key), NULL);
   g_signal_connect(t->view, "close", G_CALLBACK(on_close), NULL);
   g_signal_connect(t->view, "create", G_CALLBACK(on_create), NULL);
+  g_signal_connect(t->view, "authenticate", G_CALLBACK(on_authenticate), NULL);
+  WebKitFindController *fc = webkit_web_view_get_find_controller(t->view);
+  g_signal_connect(fc, "found-text", G_CALLBACK(on_found_text), NULL);
+  g_signal_connect(fc, "failed-to-find-text", G_CALLBACK(on_find_failed), NULL);
 }
 
 static void place_tab(Tab *t) {
@@ -1393,6 +1538,32 @@ static void handle_line(const char *line) {
       g_free(download_dir);
       download_dir = g_strdup(dir);
     }
+  } else if (!strcmp(cmd, "headers")) {
+    /* WebKitGTK has no way to add a header to every request: not followed. */
+  } else if (!strcmp(cmd, "auth-reply")) {
+    int req = int_of(c, "req", 0);
+    AuthWait *a = g_hash_table_lookup(auths, GINT_TO_POINTER(req));
+    if (a) {
+      if (bool_of(c, "ok", FALSE)) {
+        WebKitCredential *cred = webkit_credential_new(str_of(c, "user", ""), str_of(c, "password", ""),
+                                                       WEBKIT_CREDENTIAL_PERSISTENCE_FOR_SESSION);
+        webkit_authentication_request_authenticate(a->request, cred);
+        webkit_credential_free(cred);
+      } else {
+        webkit_authentication_request_cancel(a->request);
+      }
+      g_hash_table_remove(auths, GINT_TO_POINTER(req));
+    }
+  } else if (!strcmp(cmd, "clear-storage")) {
+    /* Firefox cleared its site data: the mirrored jars' storage and caches
+     * go too (their cookies are Firefox's to replace). */
+    GHashTableIter it;
+    gpointer k, v;
+    g_hash_table_iter_init(&it, jars);
+    while (g_hash_table_iter_next(&it, &k, &v))
+      if ((!strcmp(k, "normal") || !strcmp(k, "private")) && ((Jar *)v)->context)
+        webkit_website_data_manager_clear(webkit_web_context_get_website_data_manager(((Jar *)v)->context),
+                                          WEBKIT_WEBSITE_DATA_ALL & ~WEBKIT_WEBSITE_DATA_COOKIES, 0, NULL, NULL, NULL);
   } else if (!strcmp(cmd, "download-cancel")) {
     WebKitDownload *d = g_hash_table_lookup(downloads, GINT_TO_POINTER((int)int_of(c, "dl", 0)));
     if (d) webkit_download_cancel(d);
@@ -1518,7 +1689,10 @@ static void handle_line(const char *line) {
     apply_geometry(t);
   } else if (!strcmp(cmd, "close")) {
     if (focused_tab == id) focus_firefox(t->win);
-    destroy_tab(t, TRUE);
+    /* "ask": let the page object first ("leave this page?"). It closes if
+     * it doesn't, or the user agrees (the view's "close" signal). */
+    if (bool_of(c, "ask", FALSE)) webkit_web_view_try_close(t->view);
+    else destroy_tab(t, TRUE);
   } else if (!strcmp(cmd, "navigate")) {
     const char *url = str_of(c, "url", NULL);
     if (url) webkit_web_view_load_uri(t->view, url);
@@ -1539,6 +1713,27 @@ static void handle_line(const char *line) {
     focus_tab(t);
   } else if (!strcmp(cmd, "devtools")) {
     webkit_web_inspector_show(webkit_web_view_get_inspector(t->view));
+  } else if (!strcmp(cmd, "eval")) {
+    eval_in_view(t->view, id, int_of(c, "req", 0), str_of(c, "code", "null"));
+  } else if (!strcmp(cmd, "find")) {
+    WebKitFindController *fc = webkit_web_view_get_find_controller(t->view);
+    const char *text = str_of(c, "text", "");
+    gboolean forward = bool_of(c, "forward", TRUE);
+    if (!*text) {
+      webkit_find_controller_search_finish(fc);
+    } else if (bool_of(c, "next", FALSE) && !g_strcmp0(text, webkit_find_controller_get_search_text(fc))) {
+      if (forward) webkit_find_controller_search_next(fc);
+      else webkit_find_controller_search_previous(fc);
+    } else {
+      guint32 options = WEBKIT_FIND_OPTIONS_WRAP_AROUND;
+      if (!bool_of(c, "matchCase", FALSE)) options |= WEBKIT_FIND_OPTIONS_CASE_INSENSITIVE;
+      if (!forward) options |= WEBKIT_FIND_OPTIONS_BACKWARDS;
+      webkit_find_controller_search(fc, text, options, 1000);
+    }
+  } else if (!strcmp(cmd, "find-stop")) {
+    webkit_find_controller_search_finish(webkit_web_view_get_find_controller(t->view));
+  } else if (!strcmp(cmd, "print")) {
+    print_to_pdf(t, str_of(c, "path", ""));
   } else {
     log_msg("unknown command");
   }
@@ -1592,6 +1787,7 @@ int main(int argc, char **argv) {
   checks = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
   dialogs = g_hash_table_new(g_direct_hash, g_direct_equal);
   downloads = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_object_unref);
+  auths = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, auth_wait_free);
   media_requests = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, media_request_free);
   inbuf = g_string_new(NULL);
 
@@ -1610,6 +1806,11 @@ int main(int argc, char **argv) {
   JsonBuilder *ready = event("ready", -1);
   add_bool(ready, "sandbox", webkit_web_context_get_sandbox_enabled(probe));
   g_object_unref(probe);
+  char *version = g_strdup_printf("WebKitGTK %u.%u.%u", webkit_get_major_version(), webkit_get_minor_version(),
+                                  webkit_get_micro_version());
+  add_str(ready, "version", version);
+  g_free(version);
+  add_bool(ready, "persistent", FALSE);
   emit(ready);
   gtk_main();
   fflush(stdout);

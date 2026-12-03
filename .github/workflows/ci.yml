@@ -7,9 +7,9 @@ name: CI
 #           first moved to the newest Firefox and CEF releases
 #           (./setup.sh --update), so an engine update that breaks the glue
 #           shows up within a week instead of when someone next re-pins.
-#           Nothing is committed: the new versions.json is attached to the
-#           run, ready to commit if it passed; if it failed, the glue needs
-#           work before the pins can move.
+#           If the tests pass, the moved pins are offered as a pull
+#           request (and the new versions.json is attached to the run either
+#           way); if they fail, the glue needs work before the pins can move.
 on:
   push:
   pull_request:
@@ -27,7 +27,10 @@ jobs:
     # x86_64. The suite has also been run on Ubuntu 26.04 aarch64 (see
     # README, "Running the tests"); GitHub's ARM runners aren't used here.
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
+    permissions:
+      contents: write        # the "latest" run pushes a branch with the moved pins
+      pull-requests: write   # ...and opens a pull request for it
     env:
       LATEST: ${{ github.event_name == 'schedule' || inputs.latest == true }}
       # Ubuntu 23.10+ restricts unprivileged user namespaces, which
@@ -89,12 +92,51 @@ jobs:
       - name: Engine protocol, downloads and repository tests
         run: >
           xvfb-run -a -s "-screen 0 1280x1024x24"
-          python3 -m pytest -v -rs tests/test_engine_protocol.py tests/test_deps.py tests/test_repo.py
+          python3 -m pytest -v -rs -rP tests/test_engine_protocol.py tests/test_engine_features.py
+          tests/test_deps.py tests/test_repo.py
 
       - name: Browser tests (Marionette)
         run: >
           xvfb-run -a -s "-screen 0 1280x1024x24"
-          python3 -m pytest -v -rs tests/test_browser.py
+          python3 -m pytest -v -rs tests/test_browser.py tests/test_browser_features.py
+
+      # Questions about what the engines allow (tests/test_spikes.py): the
+      # answers are printed, and "no" is a skip, not a failure.
+      - name: What the engines allow (answers only)
+        continue-on-error: true
+        run: >
+          xvfb-run -a -s "-screen 0 1280x1024x24"
+          python3 -m pytest -v -rs -rP tests/test_spikes.py
+
+      # A "latest" run that got this far has tested the new engines: offer
+      # the moved pins as a pull request, so a security update is one merge
+      # away instead of waiting for someone to re-pin by hand. Needs
+      # "Allow GitHub Actions to create and approve pull requests" in the
+      # repository's Actions settings; without it this step fails and the
+      # attached versions.json is still there to commit.
+      - name: Open a pull request with the tested pins
+        if: env.LATEST == 'true' && success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet -- versions.json; then
+            echo "The pins are already the latest releases."
+            exit 0
+          fi
+          pins="$(python3 -c "import json; v = json.load(open('versions.json')); print('Firefox ' + v['firefox']['version'] + ', CEF ' + v['cef']['version'].split('+')[0])")"
+          branch="pins/$(date -u +%Y-%m-%d)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add versions.json
+          git commit -m "Move the pins to $pins"
+          git push --force origin "$branch"
+          gh pr view "$branch" >/dev/null 2>&1 || gh pr create --base "${{ github.event.repository.default_branch }}" --head "$branch" \
+            --title "Move the pins to $pins" \
+            --body "The weekly run built these releases and passed the engine protocol and browser tests with them: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+          Merging moves every install to them at its next \`./setup.sh\`. Checks don't run again on this pull request (it was opened by the workflow itself); the run above is the test."
 
       # Everything above runs both engines without their sandboxes (see
       # HYBRID_NO_SANDBOX at the top). The runner can lift the restriction
@@ -110,7 +152,7 @@ jobs:
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           xvfb-run -a -s "-screen 0 1280x1024x24" \
-            python3 -m pytest -v -rs -rP tests/test_engine_protocol.py -k "not sandbox_can_be_kept_off"
+            python3 -m pytest -v -rs -rP tests/test_engine_protocol.py tests/test_engine_features.py -k "not sandbox_can_be_kept_off"
 
       - name: Upload screenshots and logs
         if: failure() || steps.sandboxed.outcome == 'failure'

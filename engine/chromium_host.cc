@@ -45,7 +45,9 @@
 #include "include/cef_client.h"
 #include "include/cef_command_line.h"
 #include "include/cef_cookie.h"
+#include "include/cef_devtools_message_observer.h"
 #include "include/cef_download_handler.h"
+#include "include/cef_find_handler.h"
 #include "include/cef_jsdialog_handler.h"
 #include "include/cef_parser.h"
 #include "include/cef_request_context.h"
@@ -54,6 +56,7 @@
 #include "include/cef_resource_request_handler.h"
 #include "include/cef_parser.h"
 #include "include/cef_stream.h"
+#include "include/cef_version.h"
 #include "include/wrapper/cef_stream_resource_handler.h"
 #include "include/wrapper/cef_closure_task.h"
 #include "include/wrapper/cef_helpers.h"
@@ -818,7 +821,14 @@ struct Verdict {
   std::string redirect_url;    // follow this instead
   bool has_body = false;       // serve this body instead
   std::string body, mime;
+  // Request headers to set (what an extension added in Firefox).
+  std::vector<std::pair<std::string, std::string>> headers;
 };
+
+// Headers Firefox adds to every request by the user's choice (Do Not Track,
+// Global Privacy Control): the shell names them, each request gets them.
+std::mutex g_headers_mutex;
+std::vector<std::pair<std::string, std::string>> g_headers;
 void ResolveCheckWith(int req, const Verdict& v, bool from_timeout);
 
 // Firefox didn't answer in time (busy, hung, or the bridge broke). A page
@@ -944,7 +954,7 @@ void ResolveCheckWith(int req, const Verdict& v, bool from_timeout) {
   // Timeouts and "no verdict" answers are never cached: the next request
   // asks again.
   if (!from_timeout && v.cache && v.reason != "no verdict" && v.redirect_url.empty() &&
-      !v.has_body) {
+      !v.has_body && v.headers.empty()) {
     g_verdicts[pc.cache_key] = v.reason;
   }
   for (size_t i = 0; i < pc.callbacks.size(); i++) {
@@ -952,6 +962,7 @@ void ResolveCheckWith(int req, const Verdict& v, bool from_timeout) {
       pc.callbacks[i]->Cancel();
       continue;
     }
+    for (auto& [name, value] : v.headers) pc.requests[i]->SetHeaderByName(name, value, true);
     if (!v.redirect_url.empty()) {
       pc.requests[i]->SetURL(v.redirect_url);
     } else if (v.has_body) {
@@ -968,6 +979,142 @@ void ResolveCheckWith(int req, const Verdict& v, bool from_timeout) {
     Emit(d);
   }
 }
+
+// ----------------------------------------------------------------- eval --
+// The shell runs a script in a tab's page and gets its value back, as JSON
+// text: to compare layouts between engines, keep the scroll position across
+// an engine switch, fill a saved login. Chromium hands a value back through
+// its DevTools protocol.
+
+struct EvalWait {
+  int tab, req;
+};
+std::map<int, EvalWait> g_evals;  // DevTools message id -> who asked
+int g_next_devtools_message = 1000;
+std::map<int, CefRefPtr<CefRegistration>> g_eval_observers;  // by tab
+const size_t kMaxEvalResult = 2 * 1024 * 1024;
+
+class EvalObserver : public CefDevToolsMessageObserver {
+ public:
+  void OnDevToolsMethodResult(CefRefPtr<CefBrowser>, int message_id, bool success,
+                              const void* result, size_t result_size) override {
+    auto it = g_evals.find(message_id);
+    if (it == g_evals.end()) return;
+    const EvalWait w = it->second;
+    g_evals.erase(it);
+    // {"result":{"type":"string","value":"<json>"}}, or "exceptionDetails".
+    bool ok = false;
+    std::string json;
+    CefRefPtr<CefValue> v;
+    if (success && result && result_size <= 2 * kMaxEvalResult)
+      v = CefParseJSON(result, result_size, JSON_PARSER_RFC);
+    if (v && v->GetType() == VTYPE_DICTIONARY) {
+      auto dict = v->GetDictionary();
+      CefRefPtr<CefDictionaryValue> r;
+      if (!dict->HasKey("exceptionDetails")) r = dict->GetDictionary("result");
+      if (r && r->GetType("value") == VTYPE_STRING) {
+        json = r->GetString("value");
+        ok = json.size() <= kMaxEvalResult;
+        if (!ok) json.clear();
+      }
+    }
+    auto d = Event("eval-result", w.tab);
+    d->SetInt("req", w.req);
+    d->SetBool("ok", ok);
+    d->SetString("json", json);
+    Emit(d);
+  }
+
+ private:
+  IMPLEMENT_REFCOUNTING(EvalObserver);
+};
+
+// |gesture|: run as if the user had just acted in the page (what a page
+// needs before it may ask "leave this page?"); tests use it.
+void EvalInTab(int tab, CefRefPtr<CefBrowser> b, int req, const std::string& code,
+               bool gesture) {
+  auto fail = [&] {
+    auto d = Event("eval-result", tab);
+    d->SetInt("req", req);
+    d->SetBool("ok", false);
+    d->SetString("json", "");
+    Emit(d);
+  };
+  if (!g_eval_observers.count(tab))
+    g_eval_observers[tab] = b->GetHost()->AddDevToolsMessageObserver(new EvalObserver());
+  auto params = CefDictionaryValue::Create();
+  // The value as JSON text, whatever it is, once any promise has settled.
+  params->SetString("expression", "(async () => JSON.stringify(await (" + code + ")) ?? 'null')()");
+  params->SetBool("returnByValue", true);
+  params->SetBool("awaitPromise", true);
+  if (gesture) params->SetBool("userGesture", true);
+  const int message = g_next_devtools_message++;
+  g_evals[message] = {tab, req};
+  if (!b->GetHost()->ExecuteDevToolsMethod(message, "Runtime.evaluate", params)) {
+    g_evals.erase(message);
+    fail();
+  }
+}
+
+// ------------------------------------------------------------ HTTP sign-in --
+// A site (or proxy) asking for a name and password. Firefox asks the user
+// and answers with an auth-reply command.
+
+struct AuthWait {
+  int tab;
+  CefRefPtr<CefAuthCallback> callback;
+};
+std::map<int, AuthWait> g_auths;
+int g_next_auth = 1;
+
+void StartAuth(int browser_id, bool proxy, std::string host, int port, std::string realm,
+               std::string scheme, CefRefPtr<CefAuthCallback> callback) {
+  CEF_REQUIRE_UI_THREAD();
+  auto bt = g_browser_to_tab.find(browser_id);
+  if (bt == g_browser_to_tab.end()) {
+    callback->Cancel();  // not a tab: nobody to ask
+    return;
+  }
+  const int req = g_next_auth++;
+  g_auths[req] = {bt->second, callback};
+  auto d = Event("auth", bt->second);
+  d->SetInt("req", req);
+  d->SetBool("proxy", proxy);
+  d->SetString("host", host);
+  d->SetInt("port", port);
+  d->SetString("realm", realm);
+  d->SetString("scheme", scheme);
+  Emit(d);
+}
+
+// ------------------------------------------------------------- printing --
+// A page is printed by writing it out as a PDF, which Firefox then opens
+// and prints: its print dialog, its printers.
+
+class PdfDone : public CefPdfPrintCallback {
+ public:
+  explicit PdfDone(int tab) : tab_(tab) {}
+  void OnPdfPrintFinished(const CefString& path, bool ok) override {
+    auto d = Event("printed", tab_);
+    d->SetString("path", path);
+    d->SetBool("ok", ok);
+    Emit(d);
+  }
+
+ private:
+  int tab_;
+  IMPLEMENT_REFCOUNTING(PdfDone);
+};
+
+// ------------------------------------------------------- stored site data --
+// With HYBRID_CHROMIUM_PERSIST the shared profile is kept on disk between
+// sessions. When Firefox clears its site data the shell says so: open pages'
+// storage is cleared at once, and the rest when the host next starts (the
+// marker file below), since Chromium offers no way to clear a profile whole.
+
+std::string g_persistent_root;  // empty: the profile is in memory
+
+std::string ClearMarker(const std::string& root) { return root + "/hybrid-clear-on-start"; }
 
 // ------------------------------------------------------------ downloads --
 // Chromium drops a download nobody takes, so the host takes each one: it is
@@ -1061,6 +1208,7 @@ class HostClient : public CefClient,
                    public CefRequestHandler,
                    public CefPermissionHandler,
                    public CefDownloadHandler,
+                   public CefFindHandler,
                    public CefResourceRequestHandler {
  public:
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
@@ -1119,6 +1267,10 @@ class HostClient : public CefClient,
     const bool nav = request->GetResourceType() == RT_MAIN_FRAME;
     if (nav) SetNavUrl(browser->GetIdentifier(), url);  // even for data: pages
     if (!IsWeb(url)) return RV_CONTINUE;
+    {
+      std::lock_guard<std::mutex> lock(g_headers_mutex);
+      for (auto& [name, value] : g_headers) request->SetHeaderByName(name, value, true);
+    }
     std::string top;
     if (!nav) {
       CefRefPtr<CefFrame> main = browser->GetMainFrame();
@@ -1178,6 +1330,28 @@ class HostClient : public CefClient,
   CefRefPtr<CefKeyboardHandler> GetKeyboardHandler() override { return this; }
   CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return this; }
   CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
+  CefRefPtr<CefFindHandler> GetFindHandler() override { return this; }
+
+  // Find in page: how many matches, and which one is selected.
+  void OnFindResult(CefRefPtr<CefBrowser> b, int, int count, const CefRect&,
+                    int active, bool final_update) override {
+    auto d = Event("find", TabIdFor(b));
+    d->SetInt("count", count);
+    d->SetInt("active", active);
+    d->SetBool("final", final_update);
+    Emit(d);
+  }
+
+  // IO thread. See "HTTP sign-in".
+  bool GetAuthCredentials(CefRefPtr<CefBrowser> browser, const CefString&, bool is_proxy,
+                          const CefString& host, int port, const CefString& realm,
+                          const CefString& scheme, CefRefPtr<CefAuthCallback> callback) override {
+    if (!browser) return false;
+    CefPostTask(TID_UI, base::BindOnce(&StartAuth, browser->GetIdentifier(), is_proxy,
+                                       host.ToString(), port, realm.ToString(),
+                                       scheme.ToString(), callback));
+    return true;
+  }
 
   // Downloads (see "downloads" above). All on the UI thread.
   bool CanDownload(CefRefPtr<CefBrowser>, const CefString&, const CefString&) override {
@@ -1388,6 +1562,15 @@ class HostClient : public CefClient,
     if (g_focused_tab == id) g_focused_tab = -1;
     g_problem_counts.erase(id);
     g_problem_urls.erase(id);
+    g_eval_observers.erase(id);
+    for (auto ait = g_auths.begin(); ait != g_auths.end();) {
+      if (ait->second.tab == id) {
+        ait->second.callback->Cancel();
+        ait = g_auths.erase(ait);
+      } else {
+        ++ait;
+      }
+    }
     // Requests the tab was still waiting on: dropped unanswered.
     for (auto mit = g_media_requests.begin(); mit != g_media_requests.end();) {
       if (mit->second.tab == id) mit = g_media_requests.erase(mit);
@@ -1410,7 +1593,6 @@ class HostClient : public CefClient,
       case 0x57: if (ctrl) key = "ctrl+w"; break;
       case 0x4C: if (ctrl) key = "ctrl+l"; break;
       case 0x4E: if (ctrl) key = shift ? "ctrl+shift+n" : "ctrl+n"; break;
-      case 0x50: if (ctrl && shift) key = "ctrl+shift+p"; break;
       case 0x09: if (ctrl) key = shift ? "ctrl+shift+tab" : "ctrl+tab"; break;
       case 0x21: if (ctrl) key = "ctrl+pageup"; break;
       case 0x22: if (ctrl) key = "ctrl+pagedown"; break;
@@ -1418,6 +1600,10 @@ class HostClient : public CefClient,
       case 0x75: key = "f6"; break;
       case 0x74: key = shift ? "shift+f5" : "f5"; break;
       case 0x7B: key = "devtools"; break;                          // F12
+      case 0x46: if (ctrl && !shift && !alt) key = "find"; break;  // Ctrl+F
+      case 0x47: if (ctrl) key = shift ? "find-previous" : "find-next"; break;  // Ctrl+G
+      case 0x72: key = shift ? "find-previous" : "find-next"; break;            // F3
+      case 0x50: if (ctrl) key = shift ? "ctrl+shift+p" : "print"; break;       // Ctrl+P
       case 0x49: if (ctrl && shift) key = "devtools"; break;       // Ctrl+Shift+I
       case 0x52: if (ctrl) key = shift ? "ctrl+shift+r" : "ctrl+r"; break;
       case 0xBB: case 0x6B: if (ctrl) key = "zoom-in"; break;    // = / numpad +
@@ -1619,6 +1805,53 @@ void HandleLine(const std::string& line) {
     if (!dir.empty() && dir[0] == '/') g_download_dir = dir;
     return;
   }
+  if (cmd == "headers") {
+    // Replaces the set. Only plain header names and values are taken.
+    std::vector<std::pair<std::string, std::string>> list;
+    if (auto h = c->GetDictionary("headers")) {
+      CefDictionaryValue::KeyList keys;
+      h->GetKeys(keys);
+      for (auto& k : keys) {
+        const std::string name = k.ToString(), value = h->GetString(k).ToString();
+        const bool plain = !name.empty() && name.size() < 64 && value.size() < 256 &&
+            name.find_first_of(" \r\n:") == std::string::npos &&
+            value.find_first_of("\r\n") == std::string::npos;
+        if (plain && h->GetType(k) == VTYPE_STRING) list.emplace_back(name, value);
+      }
+    }
+    std::lock_guard<std::mutex> lock(g_headers_mutex);
+    g_headers = std::move(list);
+    return;
+  }
+  if (cmd == "auth-reply") {
+    auto a = g_auths.find(c->GetInt("req"));
+    if (a != g_auths.end()) {
+      CefRefPtr<CefAuthCallback> cb = a->second.callback;
+      g_auths.erase(a);
+      if (c->GetBool("ok")) cb->Continue(c->GetString("user"), c->GetString("password"));
+      else cb->Cancel();
+    }
+    return;
+  }
+  if (cmd == "clear-storage") {
+    // Firefox cleared its site data (see "stored site data").
+    for (auto& [tid, t] : g_tabs) {
+      if (!t.browser || StartsWith(t.jar, "site:") || StartsWith(t.jar, "container:") ||
+          StartsWith(t.jar, "private-site:")) continue;
+      const std::string url = t.browser->GetMainFrame()->GetURL().ToString();
+      if (!IsWeb(url)) continue;
+      const size_t path = url.find('/', url.find("://") + 3);
+      auto params = CefDictionaryValue::Create();
+      params->SetString("origin", url.substr(0, path));
+      params->SetString("storageTypes", "all");
+      t.browser->GetHost()->ExecuteDevToolsMethod(0, "Storage.clearDataForOrigin", params);
+      t.browser->GetHost()->ExecuteDevToolsMethod(0, "Network.clearBrowserCache", nullptr);
+    }
+    if (!g_persistent_root.empty()) {
+      if (FILE* f = std::fopen(ClearMarker(g_persistent_root).c_str(), "w")) std::fclose(f);
+    }
+    return;
+  }
   if (cmd == "download-cancel") {
     auto dl = g_download_callbacks.find(static_cast<uint32_t>(c->GetInt("dl")));
     if (dl != g_download_callbacks.end()) dl->second->Cancel();
@@ -1712,6 +1945,17 @@ void HandleLine(const std::string& line) {
         bin->GetData(&v.body[0], v.body.size(), 0);
       }
       if (c->HasKey("redirectMime")) v.mime = c->GetString("redirectMime");
+    }
+    if (auto h = c->GetDictionary("headers")) {
+      CefDictionaryValue::KeyList keys;
+      h->GetKeys(keys);
+      for (auto& k : keys) {
+        const std::string name = k.ToString(), value = h->GetString(k).ToString();
+        if (!name.empty() && name.size() < 64 && value.size() < 256 &&
+            name.find_first_of(" \r\n:") == std::string::npos &&
+            value.find_first_of("\r\n") == std::string::npos)
+          v.headers.emplace_back(name, value);
+      }
     }
     ResolveCheckWith(c->GetInt("req"), v, false);
     return;
@@ -1813,7 +2057,15 @@ void HandleLine(const std::string& line) {
     ApplyGeometry(t);
   } else if (cmd == "close") {
     if (g_focused_tab == id) FocusFirefox(t.win);
-    CloseTab(t);
+    if (c->GetBool("ask") && b) {
+      // Let the page object first ("leave this page?"): it closes if it
+      // doesn't, or the user agrees. Nothing is sent if they stay; the
+      // shell knows from its own answer to the dialog.
+      b->GetHost()->CloseDevTools();
+      b->GetHost()->CloseBrowser(false);
+    } else {
+      CloseTab(t);
+    }
   } else if (!b) {
     // Not created yet; geometry is applied when it is.
   } else if (cmd == "navigate") {
@@ -1832,6 +2084,27 @@ void HandleLine(const std::string& line) {
     b->StopLoad();
   } else if (cmd == "devtools") {
     ShowDevToolsFor(b);
+  } else if (cmd == "eval") {
+    EvalInTab(id, b, c->GetInt("req"), c->GetString("code"), c->GetBool("gesture"));
+  } else if (cmd == "find") {
+    const std::string text = c->GetString("text");
+    if (text.empty()) b->GetHost()->StopFinding(true);
+    else b->GetHost()->Find(text, !c->HasKey("forward") || c->GetBool("forward"),
+                            c->GetBool("matchCase"), c->GetBool("next"));
+  } else if (cmd == "find-stop") {
+    b->GetHost()->StopFinding(true);
+  } else if (cmd == "print") {
+    const std::string path = c->GetString("path");
+    if (path.empty() || path[0] != '/') {
+      auto d = Event("printed", id);
+      d->SetString("path", path);
+      d->SetBool("ok", false);
+      Emit(d);
+    } else {
+      CefPdfPrintSettings settings;
+      settings.print_background = true;
+      b->GetHost()->PrintToPDF(path, settings, new PdfDone(id));
+    }
   } else if (cmd == "zoom") {
     b->GetHost()->SetZoomLevel(c->GetDouble("level"));
     // Make the embedded view re-layout and repaint at the new zoom now.
@@ -1926,6 +2199,8 @@ class HostApp : public CefApp, public CefBrowserProcessHandler {
     auto ready = Event("ready");
     ready->SetBool("sandbox", !g_no_sandbox &&
         !CefCommandLine::GetGlobalCommandLine()->HasSwitch("no-sandbox"));
+    ready->SetString("version", CEF_VERSION);
+    ready->SetBool("persistent", !g_persistent_root.empty());
     Emit(ready);
   }
 
@@ -2029,6 +2304,9 @@ int main(int argc, char* argv[]) {
   if (std::getenv("HYBRID_CHROMIUM_PERSIST")) {
     const char* profile = std::getenv("HYBRID_CHROMIUM_PROFILE");
     root = profile ? profile : "/tmp/hybrid-chromium-profile";
+    g_persistent_root = root;
+    // Firefox's site data was cleared while this profile was in use.
+    if (access(ClearMarker(root).c_str(), F_OK) == 0) RemoveTree(root);
   } else {
     g_ram_root = MakeRamRoot();
     root = g_ram_root.empty() ? "/tmp/hybrid-chromium-fallback" : g_ram_root;

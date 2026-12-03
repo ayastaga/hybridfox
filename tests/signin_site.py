@@ -269,6 +269,67 @@ asked.then(r => {
             return self.send("""<!doctype html><title>Third-party image</title>
 <body style="font:22px sans-serif;margin:30px"><h1>Third-party image</h1>
 <img src="http://%s/pixel.svg?from=third-party" width=16 height=16 alt="">""" % html.escape(via))
+        if u.path == "/auth":
+            # HTTP sign-in: only ann with her password gets the page.
+            import base64
+            given = self.headers.get("Authorization", "")
+            if given != "Basic " + base64.b64encode(b"ann:secret").decode():
+                return self.send("sign in first", "text/plain", status=401,
+                                 headers=[("WWW-Authenticate", 'Basic realm="Test Realm"')])
+            return self.send("""<!doctype html><title>Signed in over HTTP</title>
+<body><p>Hello ann.</p><script>fetch('/_report?auth=ann');</script>""")
+        if u.path == "/tall":
+            # Taller than any window, with a word to find three times.
+            return self.send("""<!doctype html><title>Tall page</title>
+<body style="margin:0;font:22px sans-serif"><p id=top>needle at the top</p>
+<div style="height:2500px"></div><p id=middle>a needle in the middle</p>
+<div style="height:2500px"></div><p id=bottom>and a needle at the bottom</p>""")
+        if u.path == "/layout":
+            # One box whose height depends on the engine that asked, among
+            # things that are the same everywhere.
+            height = {"gecko": 100, "blink": 140, "webkit": 180}.get(engine_of(self.headers.get("User-Agent", "")), 60)
+            return self.send("""<!doctype html><title>Layout</title>
+<body style="margin:0;font:20px/30px monospace"><h1 id=head style="margin:0;height:40px">Layout</h1>
+<div id=box style="height:%dpx;width:300px;background:#cde"></div>
+<p id=after style="margin:0;height:30px;width:300px">after the box</p>
+<div id=tail style="height:3000px;width:50px"></div>""" % height)
+        if u.path == "/login-form":
+            return self.send("""<!doctype html><title>Sign in</title>
+<body style="font:22px sans-serif;margin:30px"><form id=f onsubmit="return false">
+<input id=u name=username type=text autocomplete=username>
+<input id=p name=password type=password autocomplete=current-password>
+</form><iframe src="/login-frame" width=300 height=80></iframe><script>
+const u = document.getElementById('u'), p = document.getElementById('p');
+let events = 0;
+for (const el of [u, p]) el.addEventListener('input', () => {
+  events++;
+  if (u.value && p.value) fetch('/_report?form=' + encodeURIComponent(u.value + ':' + p.value) + '&events=' + events);
+});
+</script>""")
+        if u.path == "/login-frame":
+            return self.send("""<!doctype html><body><input id=fp type=password><script>
+document.getElementById('fp').addEventListener('input', e => fetch('/_report?frame=' + encodeURIComponent(e.target.value)));
+</script>""")
+        if u.path == "/storage":
+            # Site storage: ?set=x stores x; either way the page reports
+            # what is stored.
+            return self.send("""<!doctype html><title>Storage</title><script>
+const set = new URLSearchParams(location.search).get('set');
+if (set) localStorage.setItem('hybrid', set);
+fetch('/_report?stored=' + encodeURIComponent(localStorage.getItem('hybrid') || 'nothing'));
+</script>""")
+        if u.path == "/unload":
+            # Objects to being left, once something has happened in it.
+            return self.send("""<!doctype html><title>Unsaved work</title>
+<body style="font:22px sans-serif;margin:30px"><p>Unsaved work here.</p><script>
+window.addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = 'x'; });
+</script>""")
+        if u.path == "/feature":
+            # Uses something only Chromium has, without checking for it.
+            return self.send("""<!doctype html><title>Needs WebUSB</title>
+<body><p>Looking for USB devices.</p><script>
+navigator.usb.getDevices().then(d => fetch('/_report?usb=' + d.length));
+</script>""")
         if u.path == "/download":
             # A file sent as an attachment; says which engine fetched it.
             # |name| goes into the header as it is, so a test can ask for

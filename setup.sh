@@ -4,6 +4,9 @@
 #   ./setup.sh            download the pinned CEF + Firefox, build the engine hosts
 #   ./setup.sh --update   move the pins in versions.json to the latest releases,
 #                         download those, and rebuild
+#   ./setup.sh --esr      like --update, and move Firefox to its Extended
+#                         Support Release, which then keeps itself up to date
+#                         (security fixes only); --release goes back
 #
 # Needs: bash, curl, tar, xz, bzip2, python3, cmake (3.21+), g++ (C++20), make,
 # and X11 development headers. Disk: about 4 GB.
@@ -12,7 +15,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TP="$ROOT/third_party"
 UPDATE=0
-[[ "${1:-}" == "--update" ]] && UPDATE=1
+CHANNEL_FLAG=()
+case "${1:-}" in
+  --update) UPDATE=1 ;;
+  --esr|--release) UPDATE=1; CHANNEL_FLAG=("$1") ;;
+esac
 
 say()  { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33mwarning:\033[0m %s\n' "$*" >&2; }
@@ -45,7 +52,7 @@ mkdir -p "$TP"
 # Firefox and CEF at the exact versions pinned in versions.json, checked
 # against their published checksums (see scripts/deps.py).
 if (( UPDATE )); then
-  python3 "$ROOT/scripts/deps.py" update
+  python3 "$ROOT/scripts/deps.py" update ${CHANNEL_FLAG[@]+"${CHANNEL_FLAG[@]}"}
 else
   python3 "$ROOT/scripts/deps.py" fetch
 fi
@@ -99,9 +106,17 @@ fi
 say "Installing the hybrid layer into Firefox"
 install -Dm644 "$ROOT/shell/autoconfig.js" "$TP/firefox/defaults/pref/autoconfig.js"
 install -Dm644 "$ROOT/shell/hybrid.cfg" "$TP/firefox/hybrid.cfg"
-# Firefox's updater would replace the files above, so updates come from
-# `./setup.sh --update` instead.
-install -Dm644 "$ROOT/shell/policies.json" "$TP/firefox/distribution/policies.json"
+# Firefox's own updater: off for an ordinary release, which is pinned (the
+# shell is tested against that exact build, and updates come from
+# `./setup.sh --update`). On for the Extended Support Release, whose updates
+# are security fixes only: Mozilla ships them, signed, and this folder is
+# yours to write to.
+if [[ "$(python3 "$ROOT/scripts/deps.py" channel)" == "esr" ]]; then
+  rm -f "$TP/firefox/distribution/policies.json"
+  say "Firefox ESR: its own updater is on"
+else
+  install -Dm644 "$ROOT/shell/policies.json" "$TP/firefox/distribution/policies.json"
+fi
 
 chmod +x "$ROOT/hybridfox"
 say "Done. Start the browser with: $ROOT/hybridfox"
