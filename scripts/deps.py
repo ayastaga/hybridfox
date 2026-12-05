@@ -6,6 +6,8 @@
   scripts/deps.py update --esr        the same, with Firefox's Extended Support Release
   scripts/deps.py update --release    ...or back to its ordinary releases
   scripts/deps.py channel             print which of the two is pinned ("release" or "esr")
+  scripts/deps.py hosts-key           print the name of the prebuilt engine hosts that
+                                      match this checkout (see hosts_key below)
   scripts/deps.py fetch-test-addons   the extensions the browser tests install
                                       (uBlock Origin), into third_party/test-addons
 
@@ -237,6 +239,24 @@ def update(channel=None):
     fetch()
 
 
+# What a built engine host depends on: its sources and the CEF it links.
+HOST_SOURCES = ("engine/chromium_host.cc", "engine/webkit_host.c", "engine/CMakeLists.txt")
+
+
+def hosts_key():
+    """Names the prebuilt engine hosts for this checkout: the same sources
+    and CEF pin give the same key, anything else another. CI publishes hosts
+    under it (.github/workflows/hosts.yml) and setup.sh asks for them by it,
+    so a download can never be a host built from other code."""
+    h = hashlib.sha256()
+    h.update(load()["cef"]["version"].encode())
+    for rel in HOST_SOURCES:
+        h.update(b"\0" + rel.encode() + b"\0")
+        with open(os.path.join(ROOT, rel), "rb") as f:
+            h.update(f.read())
+    return h.hexdigest()[:16]
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "fetch":
@@ -248,6 +268,8 @@ if __name__ == "__main__":
         print(load()["firefox"].get("channel", "release"))
     elif cmd == "fetch-test-addons":
         fetch_test_addons()
+    elif cmd == "hosts-key":
+        print(hosts_key())
     else:
         print(__doc__.strip())
         sys.exit(2)

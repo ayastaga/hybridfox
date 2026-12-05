@@ -235,6 +235,30 @@ def test_samesite_only_change_in_engine_is_reported(engine, start_host, site):
     assert ev["sameSite"] == "strict" and ev["value"] == "alice"
 
 
+def test_hidden_tab_is_a_background_tab_to_its_page(engine, start_host, site):
+    """A tab nobody sees must not keep drawing and running timers at full
+    speed: the engine is told it is hidden, which the page can see too."""
+    def states():
+        return [e["query"] for e in site.log() if e["path"] == "/_report" and e["query"].startswith("vis=")]
+
+    def wait_state(want, count):
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            seen = states()
+            if len(seen) >= count and seen[count - 1] == f"vis={want}":
+                return
+            time.sleep(0.1)
+        raise AssertionError(f"expected report {count} to be {want}: {states()}")
+
+    h = start_host(engine)
+    h.create(1, site.url("/visibility"))
+    wait_state("visible", 1)
+    h.send(cmd="hide", id=1)
+    wait_state("hidden", 2)
+    h.send(cmd="show", id=1, x=0, y=TOP, w=W, h=H - TOP)
+    wait_state("visible", 3)
+
+
 def test_popup_keeps_opener_and_closes_itself(engine, start_host, parent, site):
     h = start_host(engine)
     h.create(1, site.url("/popup"))

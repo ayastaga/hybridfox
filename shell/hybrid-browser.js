@@ -142,7 +142,9 @@
           userContextId: opener?.userContextId || 0,
         });
         // Popups share their opener's profile in the engine.
-        adopt(newTab, ev.engine, ev.id, ev.url, opener?._hybrid?.jar);
+        // The address is whatever the page asked to open. Only a web
+        // address is taken as the tab's (the engine refuses the others).
+        adopt(newTab, ev.engine, ev.id, isWeb(ev.url) ? ev.url : "about:blank", opener?._hybrid?.jar);
         break;
       }
       case "closed":
@@ -304,9 +306,16 @@
   const iconCache = new Map();
   async function setEngineIcon(tab, url) {
     try {
+      // The address is the page's choice, and it is fetched here with the
+      // browser's own authority: only from the web, never one of the
+      // user's files or Firefox's own pages. An inline icon must be an
+      // image, of a size an icon could be.
+      if (typeof url !== "string") return;
+      const inline = /^data:image\//i.test(url);
+      if (inline ? url.length > 700 * 1024 : !/^https?:/i.test(url)) return;
       let dataURL = iconCache.get(url);
       if (!dataURL) {
-        if (url.startsWith("data:")) {
+        if (inline) {
           dataURL = url;
         } else {
           const res = await window.fetch(url, { credentials: "omit" });
@@ -683,6 +692,7 @@
     const jar = jarFor(url, tab);
     tab._hybrid = newState(engine, id, url, tab.label, visible);
     tab._hybrid.jar = jar;
+    tab._hybrid.givenUrl = url; // see toGecko
     tabsById.set(id, tab);
     markTab(tab);
     geckoLoad(tab.linkedBrowser, "about:blank");
@@ -759,7 +769,11 @@
     // The address comes from the engine, which got it from a page, and
     // Gecko loads it here on the browser's own authority: only ever a page
     // address (as openInEngine takes), never one of Firefox's own.
-    const target = webURL(urlOverride || h.url);
+    // A file or inline page only when Firefox itself gave the tab that
+    // address (the address bar, a bookmark, the tab it was switched from),
+    // not because an engine reported it.
+    const asked = urlOverride || h.url;
+    const target = isWeb(asked) || asked === h.givenUrl ? webURL(asked) : "about:blank";
     // The user chose Gecko for this site in this tab: don't bounce it back
     // because of a site rule.
     tab._hybridManualGecko = siteOf(target);
@@ -1054,7 +1068,7 @@
       reopenInJar(tab, url);
       return;
     }
-    h.url = url;
+    h.url = h.givenUrl = url;
     send(h.engine, { cmd: "navigate", id: h.id, url: h.url });
     refreshSoon(tab);
     // Lead with the address asked for, and not again with wherever this
@@ -3275,6 +3289,10 @@
         tooltip: engineButton.getAttribute("tooltiptext"),
       }),
       host: () => HybridHost.debugState(),
+      // Hand the window an engine event, as HybridHost would: for testing
+      // what it does with values a page chose.
+      hostEvent: ev => onHostEvent(ev),
+      icon: index => gBrowser.getIcon(tabAt(index)) || "",
       // Answer a camera/microphone bar as its buttons do.
       // Tabs waiting behind the missing-sandbox bar.
       noSandboxBars() {

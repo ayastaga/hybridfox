@@ -61,7 +61,7 @@ jobs:
       - name: Download pinned builds and build the engine hosts
         if: env.LATEST != 'true'
         run: |
-          ./setup.sh
+          ./setup.sh --build   # test these sources, not a published build
           python3 scripts/deps.py fetch-test-addons
 
       - name: Move the pins to the latest releases and build the engine hosts
@@ -69,7 +69,7 @@ jobs:
         run: |
           pins() { python3 -c "import json; v = json.load(open('versions.json')); print('Firefox', v['firefox']['version'] + ', CEF', v['cef']['version'])"; }
           before="$(pins)"
-          ./setup.sh --update
+          ./setup.sh --update --build
           python3 scripts/deps.py fetch-test-addons
           {
             echo "### Latest engines"

@@ -645,6 +645,12 @@ static void apply_geometry(Tab *t) {
   if (t->visible) XMapRaised(dpy, t->container);
   else XUnmapWindow(dpy, t->container);
   XFlush(dpy);
+  /* WebKit goes by its own widget, not our container: left shown, the page
+   * of a tab nobody sees keeps drawing and running its timers at full
+   * speed. Hidden, WebKit treats it as a background tab (the page sees
+   * document.visibilityState "hidden", as in Chromium tabs). */
+  if (t->visible) gtk_widget_show(GTK_WIDGET(t->view));
+  else gtk_widget_hide(GTK_WIDGET(t->view));
 }
 
 static void focus_firefox(int win_id) {

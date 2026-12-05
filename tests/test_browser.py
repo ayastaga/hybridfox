@@ -853,6 +853,54 @@ def test_problem_text_is_never_markup(browser, site):
     assert any("<img src=x onerror=alert(1)>" in e for e in panel["sections"][0]["entries"]), panel
 
 
+# ------------------------------------------- addresses a page chooses --
+# A page decides its icon's address, what a popup opens and (through the
+# engine) what address the tab reports. Firefox's side acts on those with
+# its own authority, so it must only ever take web addresses from them.
+# The tests hand the window engine events directly (HybridTest.hostEvent).
+
+LOCAL_FILE = "file:///etc/hostname"
+
+
+def blink_tab(browser, site, path="/red"):
+    i = browser.m.js("return HybridTest.openTab(arguments[0], 'blink')", site.url(path))
+    return i, browser.wait_tab(i, lambda t: t["engine"] == "blink" and not t["loading"], what="Blink tab")
+
+
+def test_page_cannot_make_firefox_fetch_a_local_file_as_its_icon(browser, site):
+    i, t = blink_tab(browser, site)
+    time.sleep(1)  # the page's real icon, if any, is in
+    before = browser.m.js("return HybridTest.icon(arguments[0])", i)
+    for url in (LOCAL_FILE, "chrome://branding/content/icon64.png", "data:text/html,<b>x</b>"):
+        browser.m.js("HybridTest.hostEvent({event: 'favicon', engine: 'blink', id: arguments[0], url: arguments[1]})",
+                     t["id"], url)
+    time.sleep(1.5)
+    assert browser.m.js("return HybridTest.icon(arguments[0])", i) == before
+
+
+def test_popup_asking_for_a_local_file_gets_a_blank_tab(browser, site):
+    i, t = blink_tab(browser, site)
+    count = len(browser.tabs())
+    browser.m.js("""HybridTest.hostEvent({event: 'popup', engine: 'blink', id: 990001, opener: arguments[0],
+                                          url: arguments[1], background: true})""", t["id"], LOCAL_FILE)
+    tabs = browser.tabs()
+    assert len(tabs) == count + 1
+    popup = next(x for x in tabs if x["id"] == 990001)
+    assert popup["url"] == "about:blank", popup
+
+
+def test_engine_reported_local_file_is_not_opened_in_gecko(browser, site):
+    """Switching to Gecko loads the tab's address with Firefox's authority.
+    An address the engine reported is only taken if it is a web address."""
+    i, t = blink_tab(browser, site)
+    browser.m.js("HybridTest.hostEvent({event: 'url', engine: 'blink', id: arguments[0], url: arguments[1]})",
+                 t["id"], LOCAL_FILE)
+    browser.m.js("HybridTest.switchEngine('gecko', null, arguments[0])", i)
+    after = browser.wait_tab(i, lambda t: t["engine"] == "gecko" and not t["loading"], what="tab back in Gecko")
+    time.sleep(1)
+    assert not browser.tab(i)["url"].startswith("file:"), browser.tab(i)
+
+
 # ---------------------------------------------------- missing-sandbox bar --
 
 def start_browser(request, tmp_path, site, env):

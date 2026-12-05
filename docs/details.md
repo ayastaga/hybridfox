@@ -55,9 +55,37 @@ and Arch package names are given but those systems are untested.
 ## Build and run
 
 ```bash
-./setup.sh          # downloads the pinned Firefox + CEF, builds the engines (~10 min)
+./setup.sh          # downloads the pinned Firefox + CEF and the engine hosts
 ./hybridfox         # starts the browser
 ```
+
+**The engine hosts are downloaded when they can be.** They are two small
+programs (`chromium-host`, `webkit-host`). CI builds them for every change
+to their sources or to the CEF pin, on Ubuntu 24.04 for x86_64 and ARM64,
+and publishes them as a GitHub release named after exactly those inputs
+(`scripts/deps.py hosts-key`). `./setup.sh` asks for the release with its
+own checkout's key, so what it downloads is never a host built from other
+code; then no compiler is needed and setup takes as long as the downloads.
+It builds them itself, as it always did, when there is no such release (the
+host sources were edited), when the download doesn't run here (a system
+older than the one they were built on), or with `./setup.sh --build`, which
+needs `cmake g++ make` and the X11 headers (and WebKitGTK's development
+files for the WebKit host).
+
+The download is checked against the checksum published beside it, which
+catches a damaged file, not a dishonest one: using it is trusting this
+project's GitHub releases, as running the sources is trusting its
+repository. `--build` doesn't.
+*Test:* `test_prebuilt_hosts_are_named_the_same_everywhere` (the names
+agree). Untested: the download path itself, and the workflow that
+publishes.
+
+**`install.sh` does all of it in one step** (see the README): it asks, then
+installs the system packages with `apt`, `dnf` or `pacman`; puts the source
+in `~/.local/share/hybridfox-src` (or uses the checkout it is run from);
+runs `./setup.sh`; offers the two `sudo` commands that turn on Chromium's
+sandbox where the system needs them; and adds a `hybridfox` command to
+`~/.local/bin` and HybridFox to the app menu. Untested.
 
 `./hybridfox --debug` also prints every message between Firefox and the
 engines to the terminal. `./setup.sh --update` moves the pins in
@@ -312,6 +340,25 @@ separate site's, or a container's. `HYBRID_ENGINE_IDLE_SECS` sets the time
 in seconds; `0` never stops an engine.
 *Test:* `test_idle_engine_is_stopped_and_starts_again` (Blink). Untested:
 WebKit, and a tab opened in the moment the engine is stopping.
+
+**Tabs you aren't looking at rest.** An engine tab that isn't the selected
+one is a background tab to its engine, as in any browser: the page sees
+itself hidden, and the engine stops drawing it and slows its timers. Sound
+keeps playing.
+*Test:* `test_hidden_tab_is_a_background_tab_to_its_page` (both engines).
+
+**Addresses a page chooses stay web addresses.** A page decides its icon's
+address, what a popup opens and, through the engine, the address its tab
+reports. Firefox's side acts on those with the browser's own authority, so
+it takes only `http`/`https` from them: an icon is never fetched from a
+local file or one of Firefox's own pages, a popup asking for anything else
+gets a blank tab, and switching a tab to Gecko opens a local file only if
+Firefox itself gave the tab that address (the address bar, a bookmark).
+*Tests:* `test_page_cannot_make_firefox_fetch_a_local_file_as_its_icon`,
+`test_popup_asking_for_a_local_file_gets_a_blank_tab`,
+`test_engine_reported_local_file_is_not_opened_in_gecko`. This is not a
+defence against an engine that has been taken over without its sandbox:
+that already has everything your account can reach.
 
 **Crash recovery.** If an engine's process crashes, it is restarted and its
 tabs reopen where they were, still signed in. After 3 crashes in 2 minutes
@@ -814,6 +861,8 @@ Every run of the suite (CI on each push, Ubuntu 24.04 x86_64; and Ubuntu
   doesn't cover operations that overlap. Each run draws a new sequence and
   prints its seed; `HYBRID_STRESS_SEED` repeats one, and
   `HYBRID_STRESS_STEPS` sets its length.
+- **Values a page chooses** (`tests/test_browser.py`): icon, popup and
+  reported addresses that aren't web addresses are refused.
 - **Comparing engines** (`tests/test_browser.py`): a page opened in every
   engine, the selected tab leading the others through navigation and
   reload, engines redirected apart not chasing each other, and each

@@ -29,6 +29,8 @@ Fixture pages used by the tests:
                     requests that fail (404): /missing.png, /missing.json
   /problems-markup  a page whose uncaught error's message is HTML markup
   /by-engine        redirects to /?e=ENGINE, a different page per engine
+  /visibility       reports document.visibilityState on load and whenever
+                    it changes (/_report?vis=STATE)
   /red              a red 100x100 square on white (for zoom tests)
   /third-party?via=HOST   loads an image from HOST (another origin)
   /ads-test         an ad script and a DoubleClick image (uBlock Origin)
@@ -260,6 +262,17 @@ asked.then(r => {
   document.title = 'media ' + r;
   fetch('/_report?media=' + encodeURIComponent(r));
 });
+</script>""")
+        if u.path == "/visibility":
+            return self.send("""<!doctype html><title>Visibility</title>
+<body style="font:22px sans-serif;margin:30px"><p id=r></p>
+<script>
+const tell = () => {
+  document.getElementById('r').textContent = document.visibilityState;
+  fetch('/_report?vis=' + document.visibilityState);
+};
+document.addEventListener('visibilitychange', tell);
+tell();
 </script>""")
         if u.path == "/red":
             return self.send("""<!doctype html><title>Red square</title>

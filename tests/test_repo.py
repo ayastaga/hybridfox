@@ -32,6 +32,20 @@ def test_no_self_matching_pkill():
             assert not re.search(r"\b(pgrep|pkill)\b[^\n]*\s-f\b", f.read()), name
 
 
+def test_prebuilt_hosts_are_named_the_same_everywhere():
+    """setup.sh downloads what the CI workflow publishes: both must use
+    deps.py's key and the same file name, or installs quietly fall back to
+    compiling."""
+    key = subprocess.run(["python3", os.path.join(ROOT, "scripts/deps.py"), "hosts-key"],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    assert re.fullmatch(r"[0-9a-f]{16}", key), key
+    for name in ("setup.sh", ".github/workflows/hosts.yml"):
+        with open(os.path.join(ROOT, name)) as f:
+            text = f.read()
+        assert "deps.py" in text and "hosts-key" in text, name
+        assert "hybridfox-hosts-" in text, name
+
+
 def test_shell_loaded_from_resource_url():
     """Privileged scripts can't be loaded from file:// URLs."""
     with open(os.path.join(ROOT, "shell/hybrid.cfg")) as f:
